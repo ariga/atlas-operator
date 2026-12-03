@@ -57,6 +57,8 @@ RUN apk add --update --no-cache --repository=https://dl-cdn.alpinelinux.org/alpi
     'libcrypto3>=3.5.9-r1' \
     'libssl3>=3.5.9-r1' \
     'zlib>=1.4-r0' \
+    'musl>=1.2.6-r6' \
+    'musl-utils>=1.2.6-r6' \
     'busybox>=1.38.0-r9'
 WORKDIR /
 COPY --from=builder /workspace/manager .
