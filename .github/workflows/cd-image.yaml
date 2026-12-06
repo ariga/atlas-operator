@@ -131,6 +131,7 @@ jobs:
     name: Push to DockerHub
     needs: [ghcr]
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: read
       packages: read
