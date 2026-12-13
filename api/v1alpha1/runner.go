@@ -50,15 +50,16 @@ type (
 		ActiveDeadlineSeconds *int64 `json:"activeDeadlineSeconds,omitempty"`
 		// ResyncInterval starts a new run after this interval even when the inputs of
 		// the resource did not change, for example to revert manual changes made to the
-		// database. By default, a run starts only when the inputs change or a failed
-		// run is retried.
+		// database. Each resync starts a pod, so the interval is at least 1m. By
+		// default, a run starts only when the inputs change or a failed run is retried.
 		// +optional
 		ResyncInterval *metav1.Duration `json:"resyncInterval,omitempty"`
 		// HomeVolumeClaim is the name of a PersistentVolumeClaim in the namespace of
 		// the resource, mounted as the HOME of the Atlas CLI. Each resource uses its own
 		// sub-path of the volume. Use it to keep the Atlas Cloud offline grant between
-		// runs, so runs keep working while Atlas Cloud is unreachable. By default, the
-		// HOME is an empty directory that lives as long as the run.
+		// runs, so runs keep working while Atlas Cloud is unreachable. A claim shared by
+		// resources whose runs may overlap must support the ReadWriteMany access mode.
+		// By default, the HOME is an empty directory that lives as long as the run.
 		// +optional
 		HomeVolumeClaim string `json:"homeVolumeClaim,omitempty"`
 		// Metadata contains labels and annotations added to the runner pod, for

@@ -26,16 +26,12 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
-	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	"github.com/ariga/atlas-operator/internal/controller"
 )
-
-// reportTimeout bounds how long the runner tries to report its result.
-const reportTimeout = 2 * time.Minute
 
 func main() {
 	input := flag.String("input", "/atlas/input/run.json", "path to the input of the run")
@@ -62,7 +58,7 @@ func run(ctx context.Context, input string) int {
 	}
 	// Keep reporting for a while even if the run was cancelled, as its changes
 	// may already be applied.
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reportTimeout)
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), controller.RunnerReportTimeout)
 	defer cancel()
 	if err := controller.ReportRunResult(rctx, filepath.Dir(input), in.ResultsAddress, out); err != nil {
 		logger.Error(err, "unable to report the result")

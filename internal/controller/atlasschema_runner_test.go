@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/url"
 	"os"
@@ -38,10 +39,12 @@ import (
 	"google.golang.org/grpc/status"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
@@ -147,14 +150,13 @@ func (rt *runnerTest) job(name string) *batchv1.Job {
 	return j
 }
 
-// complete plays the runner pod of a Job: it runs the input of the Job with the
-// Atlas CLI, reports the result over gRPC with the certificate of the run, and
-// marks the Job as finished. It returns the error of the report.
-func (rt *runnerTest) complete(name string, tamper func(*SchemaRunResult)) error {
+// report plays the runner of a Job: it runs the input of the Job with the Atlas
+// CLI, and reports the result over gRPC with the certificate of the run. It
+// returns the error of the report.
+func (rt *runnerTest) report(name string, tamper func(*SchemaRunResult)) error {
 	rt.t.Helper()
 	ctx := context.Background()
-	job := rt.job(name)
-	dir := rt.mountInput(job)
+	dir := rt.mountInput(rt.job(name))
 	in, err := ReadRunInput(filepath.Join(dir, runnerInputFile))
 	require.NoError(rt.t, err)
 	require.Equal(rt.t, rt.addr, in.ResultsAddress)
@@ -164,8 +166,15 @@ func (rt *runnerTest) complete(name string, tamper func(*SchemaRunResult)) error
 	}
 	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	err = ReportRunResult(rctx, dir, in.ResultsAddress, out)
-	rt.finish(job, nil, batchv1.JobComplete)
+	return ReportRunResult(rctx, dir, in.ResultsAddress, out)
+}
+
+// complete plays the runner pod of a Job, and marks the Job as complete. It
+// returns the error of the report.
+func (rt *runnerTest) complete(name string, tamper func(*SchemaRunResult)) error {
+	rt.t.Helper()
+	err := rt.report(name, tamper)
+	rt.finish(rt.job(name), nil, batchv1.JobComplete, time.Now())
 	return err
 }
 
@@ -182,9 +191,9 @@ func (rt *runnerTest) mountInput(job *batchv1.Job) string {
 	return dir
 }
 
-// finish creates the pod of the Job, terminated in the given state, and marks the
-// Job as finished.
-func (rt *runnerTest) finish(job *batchv1.Job, terminated *corev1.ContainerStateTerminated, cond batchv1.JobConditionType) {
+// finish creates the pod of the Job with its runner in the given state (exited
+// with code 0 if nil), and marks the Job as finished at the given time.
+func (rt *runnerTest) finish(job *batchv1.Job, state *corev1.ContainerState, cond batchv1.JobConditionType, at time.Time) {
 	rt.t.Helper()
 	ctx := context.Background()
 	pod := &corev1.Pod{
@@ -199,11 +208,22 @@ func (rt *runnerTest) finish(job *batchv1.Job, terminated *corev1.ContainerState
 		Spec: job.Spec.Template.Spec,
 	}
 	require.NoError(rt.t, rt.c.Create(ctx, pod))
-	if terminated != nil {
-		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: runnerContainer, State: corev1.ContainerState{Terminated: terminated}}}
-		require.NoError(rt.t, rt.c.Status().Update(ctx, pod))
+	if state == nil {
+		state = &corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Reason: "Completed"}}
 	}
-	job.Status.Conditions = append(job.Status.Conditions, batchv1.JobCondition{Type: cond, Status: corev1.ConditionTrue, Reason: "Test", Message: "finished"})
+	switch t := state.Terminated; {
+	case t == nil:
+		pod.Status.Phase = corev1.PodRunning
+	case t.ExitCode == 0:
+		pod.Status.Phase = corev1.PodSucceeded
+	default:
+		pod.Status.Phase = corev1.PodFailed
+	}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: runnerContainer, State: *state}}
+	require.NoError(rt.t, rt.c.Status().Update(ctx, pod))
+	job.Status.Conditions = append(job.Status.Conditions, batchv1.JobCondition{
+		Type: cond, Status: corev1.ConditionTrue, Reason: "Test", Message: "finished", LastTransitionTime: metav1.NewTime(at),
+	})
 	require.NoError(rt.t, rt.c.Status().Update(ctx, job))
 }
 
@@ -284,7 +304,7 @@ func TestSchemaRunner_Lifecycle(t *testing.T) {
 	rt.events()
 	require.NoError(t, rt.complete(job.Name, nil))
 	result, res = rt.reconcile()
-	require.Equal(t, ctrl.Result{}, result)
+	require.Equal(t, ctrl.Result{RequeueAfter: recheckDelay}, result)
 	require.True(t, res.IsReady())
 	require.Equal(t, dbv1alpha1.ReasonApplied, readyCondition(t, res).Reason)
 	require.NotEmpty(t, res.Status.ObservedHash)
@@ -319,7 +339,7 @@ func TestSchemaRunner_FailedRunIsRetried(t *testing.T) {
 	_, res := rt.reconcile()
 	job := rt.job(res.Status.Runner.Job)
 	// The runner pod crashed without reporting a result.
-	rt.finish(job, &corev1.ContainerStateTerminated{ExitCode: 2, Reason: "Error", Message: "panic: something went wrong"}, batchv1.JobFailed)
+	rt.finish(job, &corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 2, Reason: "Error", Message: "panic: something went wrong"}}, batchv1.JobFailed, time.Now())
 	result, res := rt.reconcile()
 	require.Equal(t, dbv1alpha1.ReasonRunnerFailed, readyCondition(t, res).Reason)
 	msg := readyCondition(t, res).Message
@@ -328,7 +348,8 @@ func TestSchemaRunner_FailedRunIsRetried(t *testing.T) {
 	require.Contains(t, msg, "exit code 2, Error: panic: something went wrong")
 	require.Equal(t, 1, res.Status.Failed)
 	require.NotNil(t, res.Status.Runner.RetryAt)
-	require.Equal(t, backoffDelayAt(1), result.RequeueAfter)
+	require.WithinDuration(t, time.Now().Add(backoffDelayAt(1)), res.Status.Runner.RetryAt.Time, 2*time.Second)
+	require.Equal(t, recheckDelay, result.RequeueAfter)
 
 	// Before the retry is due, no run starts.
 	result, _ = rt.reconcile()
@@ -371,6 +392,15 @@ func TestSchemaRunner_UntrustedResult(t *testing.T) {
 			},
 			msg: "reported an invalid status",
 		},
+		"invalid events": {
+			// Events the API server would reject are dropped; the result is applied.
+			tamper: func(r *SchemaRunResult) {
+				r.Events = append(r.Events,
+					RunEvent{Type: "Critical", Reason: "Forged", Message: "dropped"},
+					RunEvent{Type: corev1.EventTypeWarning, Reason: "not a reason!", Message: "dropped"},
+				)
+			},
+		},
 		"unknown condition": {
 			tamper: func(r *SchemaRunResult) {
 				r.Status.Conditions = append(r.Status.Conditions, metav1.Condition{Type: "Admin", Status: "True", Reason: "Pwned"})
@@ -389,7 +419,15 @@ func TestSchemaRunner_UntrustedResult(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+			rt.events()
 			_, res = rt.reconcile()
+			if tc.msg == "" {
+				require.True(t, res.IsReady())
+				for _, e := range rt.events() {
+					require.NotContains(t, e, "dropped")
+				}
+				return
+			}
 			require.False(t, res.IsReady())
 			require.Equal(t, dbv1alpha1.ReasonRunnerFailed, readyCondition(t, res).Reason)
 			require.Contains(t, readyCondition(t, res).Message, tc.msg)
@@ -406,7 +444,9 @@ func TestSchemaRunner_Resync(t *testing.T) {
 	require.NoError(t, rt.complete(res.Status.Runner.Job, nil))
 	result, res := rt.reconcile()
 	require.True(t, res.IsReady())
+	require.Equal(t, recheckDelay, result.RequeueAfter)
 	// The next run is scheduled at the end of the interval.
+	result, _ = rt.reconcile()
 	require.InDelta(t, time.Hour, result.RequeueAfter, float64(time.Minute))
 	result, _ = rt.reconcile()
 	require.InDelta(t, time.Hour, result.RequeueAfter, float64(time.Minute))
@@ -474,6 +514,8 @@ func TestSchemaRunner_JobSpec(t *testing.T) {
 	require.Equal(t, "db", tpl.Annotations["example.com/role"])
 	require.True(t, *tpl.Spec.AutomountServiceAccountToken)
 	require.Equal(t, int64(60), *job.Spec.ActiveDeadlineSeconds)
+	require.Equal(t, runnerGracePeriod, *tpl.Spec.TerminationGracePeriodSeconds)
+	require.Greater(t, time.Duration(runnerGracePeriod)*time.Second, RunnerReportTimeout, "the runner can report within its grace period")
 	require.Equal(t, map[string]string{"pool": "tools"}, tpl.Spec.NodeSelector)
 	home := tpl.Spec.Volumes[2]
 	require.Equal(t, "atlas-home", home.PersistentVolumeClaim.ClaimName)
@@ -615,4 +657,279 @@ func TestRunSchema_InvalidInput(t *testing.T) {
 	require.Equal(t, "unsupported run protocol version 99", out.Error)
 	out = RunSchema(context.Background(), &SchemaRunInput{Version: runProtocolVersion, RunID: "abc"}, nil)
 	require.Equal(t, "invalid run input: missing resource or data", out.Error)
+}
+
+// reconcilingSchema returns a resource past its first reconcile.
+func reconcilingSchema() *dbv1alpha1.AtlasSchema {
+	obj := runnerSchema()
+	obj.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionFalse, Reason: "Reconciling"}}
+	return obj
+}
+
+func TestSchemaRunner_InputsChangeDuringRun(t *testing.T) {
+	rt := newRunnerTest(t, reconcilingSchema())
+	_, res := rt.reconcile()
+	first := res.Status.Runner.Job
+	// The desired schema changes while the run is in progress.
+	res.Spec.Schema.SQL = "CREATE TABLE foo (id INT PRIMARY KEY, c1 INT NULL);"
+	require.NoError(t, rt.c.Update(context.Background(), res))
+	result, res := rt.reconcile()
+	require.Equal(t, ctrl.Result{}, result)
+	require.Equal(t, first, res.Status.Runner.Job, "the run in progress is not replaced")
+	// The run ends: its result is applied, and the resource is checked again shortly.
+	require.NoError(t, rt.complete(first, nil))
+	result, res = rt.reconcile()
+	require.True(t, res.IsReady())
+	require.Equal(t, recheckDelay, result.RequeueAfter)
+	// The check starts the next run, for the new inputs.
+	_, res = rt.reconcile()
+	require.Len(t, rt.jobs(), 2)
+	require.NotEqual(t, first, res.Status.Runner.Job)
+	require.Equal(t, dbv1alpha1.ReasonReconciling, readyCondition(t, res).Reason)
+}
+
+func TestSchemaRunner_RunNotStartedIsRetried(t *testing.T) {
+	ctx := context.Background()
+	obj := reconcilingSchema()
+	obj.Spec.Runner = &dbv1alpha1.RunnerSpec{ServiceAccountName: "atlas", ResyncInterval: &metav1.Duration{Duration: time.Hour}}
+	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "atlas", Namespace: "test", Labels: map[string]string{
+		dbv1alpha1.LabelRunnerAllowed: dbv1alpha1.RunnerAllowedValue,
+	}}}
+	rt := newRunnerTest(t, obj, sa)
+	_, res := rt.reconcile()
+	require.NoError(t, rt.complete(res.Status.Runner.Job, nil))
+	rt.reconcile()
+	require.True(t, rt.get().IsReady())
+
+	// The resync is due, but the ServiceAccount is no longer allowed.
+	sa.Labels = nil
+	require.NoError(t, rt.c.Update(ctx, sa))
+	res = rt.get()
+	res.Status.Runner.LastRunTime = &metav1.Time{Time: time.Now().Add(-2 * time.Hour)}
+	require.NoError(t, rt.c.Status().Update(ctx, res))
+	result, res := rt.reconcile()
+	require.Equal(t, dbv1alpha1.ReasonRunnerServiceAccountNotAllowed, readyCondition(t, res).Reason)
+	require.Equal(t, maxPendingDuration, result.RequeueAfter)
+	require.NotNil(t, res.Status.Runner.RetryAt, "a run that did not start is retried")
+	// The resource is not ready, so the resync alone would never start a run again.
+	result, _ = rt.reconcile()
+	require.Positive(t, result.RequeueAfter)
+	require.Len(t, rt.jobs(), 1)
+
+	// Allowed again: the retry starts the run.
+	sa.Labels = map[string]string{dbv1alpha1.LabelRunnerAllowed: dbv1alpha1.RunnerAllowedValue}
+	require.NoError(t, rt.c.Update(ctx, sa))
+	res = rt.get()
+	res.Status.Runner.RetryAt = &metav1.Time{Time: time.Now().Add(-time.Second)}
+	require.NoError(t, rt.c.Status().Update(ctx, res))
+	_, res = rt.reconcile()
+	require.Len(t, rt.jobs(), 2)
+	require.NotEmpty(t, res.Status.Runner.Job)
+}
+
+// flakyReader fails the first Secret reads with a transient error.
+type flakyReader struct {
+	client.Reader
+	failSecrets int
+}
+
+func (f *flakyReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Secret); ok && f.failSecrets > 0 {
+		f.failSecrets--
+		return apierrors.NewServiceUnavailable("etcd is unavailable")
+	}
+	return f.Reader.Get(ctx, key, obj, opts...)
+}
+
+func TestSchemaRunner_TransientResultReadError(t *testing.T) {
+	rt := newRunnerTest(t, reconcilingSchema())
+	_, res := rt.reconcile()
+	name := res.Status.Runner.Job
+	require.NoError(t, rt.complete(name, nil))
+	rt.r.apiReader = &flakyReader{Reader: rt.c, failSecrets: 1}
+	_, err := rt.r.Reconcile(context.Background(), request(rt.obj))
+	require.Error(t, err)
+	res = rt.get()
+	require.Equal(t, name, res.Status.Runner.Job, "the result of the same run is read again")
+	require.Zero(t, res.Status.Failed)
+	_, res = rt.reconcile()
+	require.True(t, res.IsReady())
+	require.Len(t, rt.jobs(), 1)
+}
+
+func TestSchemaRunner_LongName(t *testing.T) {
+	// Cut at 63 characters, this name ends with "-", which a label value cannot.
+	name := strings.Repeat("a", 62) + "-" + strings.Repeat("b", 10)
+	for _, n := range []string{name, "short", strings.Repeat("x.", 40) + "x"} {
+		require.Empty(t, validation.IsValidLabelValue(runOwnerLabel(n)), n)
+	}
+	require.Equal(t, "short", runOwnerLabel("short"))
+	require.NotEqual(t, runOwnerLabel(name), runOwnerLabel(name+"c"))
+
+	obj := reconcilingSchema()
+	obj.Name = name
+	rt := newRunnerTest(t, obj)
+	_, res := rt.reconcile()
+	require.Len(t, rt.jobs(), 1)
+	job := rt.jobs()[0]
+	require.Empty(t, validation.IsValidLabelValue(job.Labels[labelRunOwner]))
+	require.Empty(t, validation.IsValidLabelValue(job.Spec.Template.Labels[labelRunOwner]))
+
+	// The status update that recorded the run was lost: the run is adopted.
+	stale := metav1.NewTime(time.Now().Add(-24 * time.Hour))
+	retry := metav1.NewTime(time.Now().Add(-time.Hour))
+	res.Status.Runner = &dbv1alpha1.RunnerStatus{LastRunTime: &stale, RetryAt: &retry}
+	require.NoError(t, rt.c.Status().Update(context.Background(), res))
+	_, res = rt.reconcile()
+	require.Equal(t, job.Name, res.Status.Runner.Job)
+	require.Equal(t, job.Annotations[annoFingerprint], res.Status.Runner.Fingerprint)
+	require.NotNil(t, res.Status.Runner.LastRunTime)
+	require.True(t, res.Status.Runner.LastRunTime.After(stale.Time), "the adopted run sets the time of the last run")
+	require.Nil(t, res.Status.Runner.RetryAt)
+	require.Len(t, rt.jobs(), 1)
+}
+
+func TestSchemaRunner_CollectsWhenInputsUnreadable(t *testing.T) {
+	creds := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "db-creds", Namespace: "test"},
+		Data:       map[string][]byte{"url": []byte("sqlite://file?mode=memory")},
+	}
+	obj := reconcilingSchema()
+	obj.Spec.URL = ""
+	obj.Spec.URLFrom = dbv1alpha1.Secret{SecretKeyRef: &corev1.SecretKeySelector{
+		LocalObjectReference: corev1.LocalObjectReference{Name: "db-creds"}, Key: "url",
+	}}
+	rt := newRunnerTest(t, obj, creds)
+	_, res := rt.reconcile()
+	name := res.Status.Runner.Job
+	// The Secret of the database URL is deleted while the run is in progress.
+	require.NoError(t, rt.c.Delete(context.Background(), creds))
+	require.NoError(t, rt.complete(name, nil))
+	_, res = rt.reconcile()
+	require.True(t, res.IsReady(), "the run is collected without reading the inputs")
+	require.Empty(t, res.Status.Runner.Job)
+	// The next reconcile reports the unreadable inputs.
+	_, res = rt.reconcile()
+	require.Equal(t, "ReadSchema", readyCondition(t, res).Reason)
+}
+
+// jobCacheMiss is a client whose cache has not seen any Job yet.
+type jobCacheMiss struct{ client.Client }
+
+func (c jobCacheMiss) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*batchv1.Job); ok {
+		return apierrors.NewNotFound(batchv1.Resource("jobs"), key.Name)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestSchemaRunner_JobNotInCacheYet(t *testing.T) {
+	rt := newRunnerTest(t, reconcilingSchema())
+	_, res := rt.reconcile()
+	name := res.Status.Runner.Job
+	rt.r.Client = jobCacheMiss{Client: rt.c}
+	result, res := rt.reconcile()
+	require.Equal(t, ctrl.Result{}, result)
+	require.Equal(t, name, res.Status.Runner.Job)
+	require.Zero(t, res.Status.Failed)
+	require.Equal(t, dbv1alpha1.ReasonReconciling, readyCondition(t, res).Reason)
+}
+
+func TestSchemaRunner_WaitsForStoppingRunner(t *testing.T) {
+	rt := newRunnerTest(t, reconcilingSchema())
+	_, res := rt.reconcile()
+	job := rt.job(res.Status.Runner.Job)
+	// The Job failed at its deadline, while its runner is still reporting.
+	rt.finish(job, &corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, batchv1.JobFailed, time.Now())
+	result, res := rt.reconcile()
+	require.Equal(t, ctrl.Result{RequeueAfter: retryDuration}, result)
+	require.Equal(t, job.Name, res.Status.Runner.Job)
+	require.NoError(t, rt.report(job.Name, nil))
+	_, res = rt.reconcile()
+	require.True(t, res.IsReady())
+}
+
+func TestSchemaRunner_StoppingRunnerGivesUp(t *testing.T) {
+	rt := newRunnerTest(t, reconcilingSchema())
+	_, res := rt.reconcile()
+	job := rt.job(res.Status.Runner.Job)
+	// The runner did not stop within its grace period.
+	at := time.Now().Add(-time.Duration(runnerGracePeriod+1) * time.Second)
+	rt.finish(job, &corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, batchv1.JobFailed, at)
+	_, res = rt.reconcile()
+	require.Equal(t, dbv1alpha1.ReasonRunnerFailed, readyCondition(t, res).Reason)
+	require.Contains(t, readyCondition(t, res).Message, "the runner reported no result")
+	require.Empty(t, res.Status.Runner.Job)
+}
+
+func TestRunSchema_BoundedMessages(t *testing.T) {
+	big := strings.Repeat("x", 100<<10)
+	mock := &mockAtlasExec{schemaInspect: mockCmd[string]{err: errors.New(big)}}
+	rd, err := newRunData(&managedData{
+		EnvName: defaultEnvName,
+		URL:     must(url.Parse("sqlite://file?mode=memory")),
+		DevURL:  "sqlite://dev?mode=memory",
+		Desired: &url.URL{Scheme: dbv1alpha1.SchemaTypeFile, Path: "schema.sql"},
+		schema:  []byte("CREATE TABLE foo (id INT PRIMARY KEY);"),
+	})
+	require.NoError(t, err)
+	out := RunSchema(context.Background(), &SchemaRunInput{
+		Version: runProtocolVersion, RunID: "abc", Resource: reconcilingSchema(), Data: rd,
+	}, func(string, *Cloud) (AtlasExec, error) { return mock, nil })
+	require.Empty(t, out.Error)
+	c := apimeta.FindStatusCondition(out.Status.Conditions, "Ready")
+	require.NotNil(t, c)
+	require.Equal(t, "CalculatingHash", c.Reason)
+	for _, c := range out.Status.Conditions {
+		require.LessOrEqual(t, len(c.Message), maxRunMessage)
+	}
+	require.NotEmpty(t, out.Events)
+	for _, e := range out.Events {
+		require.LessOrEqual(t, len(e.Message), maxEventMessage)
+	}
+}
+
+func TestResultsServer_RejectsLargeResult(t *testing.T) {
+	ctx := context.Background()
+	rt := newRunnerTest(t, reconcilingSchema())
+	_, res := rt.reconcile()
+	job := rt.job(res.Status.Runner.Job)
+	id := runIdentityOf(job)
+	srv := NewResultsServer("", nil, rt.c, rt.c, rt.r.scheme)
+	out := &SchemaRunResult{Version: runProtocolVersion, RunID: id.RunID, UID: res.UID, Error: strings.Repeat("<", maxStoredResult)}
+	err := srv.report(ctx, id, out)
+	require.Equal(t, codes.InvalidArgument, status.Code(err), "retrying cannot store it: %v", err)
+	_, err = readStoredResult(ctx, rt.c, job)
+	require.EqualError(t, err, "the runner reported no result")
+}
+
+func TestServerCert_Renewal(t *testing.T) {
+	sc := &serverCert{pki: newTestPKI(t), hosts: []string{"localhost"}}
+	c1, err := sc.get(nil)
+	require.NoError(t, err)
+	c2, err := sc.get(nil)
+	require.NoError(t, err)
+	require.Same(t, c1, c2)
+	leaf, err := x509.ParseCertificate(c1.Certificate[0])
+	require.NoError(t, err)
+	require.WithinDuration(t, time.Now().Add(serverCertValidity), leaf.NotAfter, time.Minute)
+	// Halfway through its validity, the certificate is renewed.
+	sc.renewAt = time.Now().Add(-time.Second)
+	c3, err := sc.get(nil)
+	require.NoError(t, err)
+	require.NotSame(t, c1, c3)
+	renewed, err := x509.ParseCertificate(c3.Certificate[0])
+	require.NoError(t, err)
+	require.NotEqual(t, leaf.SerialNumber, renewed.SerialNumber)
+}
+
+func TestNextRun_MinResyncInterval(t *testing.T) {
+	last := metav1.Now()
+	res := reconcilingSchema()
+	res.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Applied"}}
+	res.Spec.Runner = &dbv1alpha1.RunnerSpec{ResyncInterval: &metav1.Duration{Duration: time.Second}}
+	res.Status.Runner = &dbv1alpha1.RunnerStatus{LastRunTime: &last}
+	next, ok := nextRun(res)
+	require.True(t, ok)
+	require.Equal(t, last.Add(minResyncInterval), next)
 }

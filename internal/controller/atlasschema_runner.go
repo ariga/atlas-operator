@@ -72,9 +72,24 @@ const (
 	annoFingerprint = "atlasgo.io/fingerprint"
 	// maxRunEvents limits the events a run reports.
 	maxRunEvents = 20
-	// maxRunMessage limits the length of a message a run reports.
+	// maxRunMessage limits the length of a condition message a run reports.
 	maxRunMessage = 16 << 10
+	// maxEventMessage limits the length of an event message a run reports.
+	maxEventMessage = 4 << 10
+	// RunnerReportTimeout bounds how long a runner tries to report its result.
+	RunnerReportTimeout = 2 * time.Minute
+	// runnerGracePeriod lets a runner stopped at its deadline report its result.
+	runnerGracePeriod = int64(RunnerReportTimeout/time.Second) + 30
+	// minResyncInterval is the shortest resync interval, as each resync is a pod.
+	minResyncInterval = time.Minute
+	// recheckDelay is when a resource is reconciled again after a run ends, to
+	// start the next run if its inputs changed while the run was in progress.
+	recheckDelay = 2 * time.Second
 )
+
+// errRunnerStopping is returned while the runner of a finished Job may still
+// report its result.
+var errRunnerStopping = errors.New("waiting for the runner to stop")
 
 type (
 	// RunnerOptions configures the runner pods of pod execution mode.
@@ -283,7 +298,7 @@ func RunSchema(ctx context.Context, in *SchemaRunInput, newCLI func(dir string, 
 		newCLI: newCLI,
 		event: func(eventtype, reason, msg string) {
 			if len(out.Events) < maxRunEvents {
-				out.Events = append(out.Events, RunEvent{Type: eventtype, Reason: reason, Message: truncate(msg, maxRunMessage)})
+				out.Events = append(out.Events, RunEvent{Type: eventtype, Reason: reason, Message: truncate(msg, maxEventMessage)})
 			}
 		},
 		// The controller computes the delay of a plan waiting for approval, as it
@@ -300,14 +315,20 @@ func RunSchema(ctx context.Context, in *SchemaRunInput, newCLI func(dir string, 
 	}
 	out.Status = res.Status
 	out.Status.Runner = nil
+	// Keep the result small enough to be stored. The controller truncates the
+	// messages it applies to the same length.
+	for i := range out.Status.Conditions {
+		out.Status.Conditions[i].Message = truncate(out.Status.Conditions[i].Message, maxRunMessage)
+	}
+	out.Error = truncate(out.Error, maxRunMessage)
 	out.Requeue, out.RequeueAfter = r.Requeue, r.RequeueAfter //nolint:staticcheck
 	return out
 }
 
 // reconcileWithRunner reconciles the resource by running the Atlas CLI in a
-// runner pod. Each call moves the resource through its runs: it collects the
-// result of the run in progress, or starts a new run when the inputs changed or
-// the last run asked to run again.
+// runner pod. It starts a new run when the inputs changed, the last run asked to
+// run again, or the resync interval elapsed. The run in progress is collected by
+// collectRun, before the inputs are read.
 func (r *AtlasSchemaReconciler) reconcileWithRunner(ctx context.Context, res *dbv1alpha1.AtlasSchema, data *managedData) (ctrl.Result, error) {
 	// The fingerprint is computed before the dev database is set up, so checking
 	// whether a run is needed does not spin up a dev database.
@@ -332,7 +353,11 @@ func (r *AtlasSchemaReconciler) reconcileWithRunner(ctx context.Context, res *db
 	case err != nil:
 		return r.resultErr(res, err, dbv1alpha1.ReasonCreatingRunner)
 	case job != nil:
-		st.Job, st.Fingerprint = job.Name, job.Annotations[annoFingerprint]
+		started := job.CreationTimestamp
+		if started.IsZero() {
+			started = metav1.Now()
+		}
+		st.Job, st.Fingerprint, st.LastRunTime, st.RetryAt = job.Name, job.Annotations[annoFingerprint], &started, nil
 		return ctrl.Result{}, nil
 	}
 	if st.Fingerprint == fp {
@@ -345,7 +370,14 @@ func (r *AtlasSchemaReconciler) reconcileWithRunner(ctx context.Context, res *db
 			return ctrl.Result{RequeueAfter: d}, nil
 		}
 	}
-	return r.startRun(ctx, res, data, rd, fp)
+	result, err := r.startRun(ctx, res, data, rd, fp)
+	if st.Job == "" && err == nil && result.RequeueAfter > 0 {
+		// The run did not start. Try again even if the inputs do not change, for
+		// example on a resync, which only starts on a ready resource.
+		t := metav1.NewTime(time.Now().Add(result.RequeueAfter))
+		st.RetryAt = &t
+	}
+	return result, err
 }
 
 // nextRun returns when the next run of a resource whose inputs did not change
@@ -356,7 +388,7 @@ func nextRun(res *dbv1alpha1.AtlasSchema) (time.Time, bool) {
 	case st.RetryAt != nil:
 		return st.RetryAt.Time, true
 	case rs != nil && rs.ResyncInterval != nil && rs.ResyncInterval.Duration > 0 && res.IsReady() && st.LastRunTime != nil:
-		return st.LastRunTime.Add(rs.ResyncInterval.Duration), true
+		return st.LastRunTime.Add(max(rs.ResyncInterval.Duration, minResyncInterval)), true
 	default:
 		return time.Time{}, false
 	}
@@ -419,8 +451,8 @@ func (r *AtlasSchemaReconciler) startRun(ctx context.Context, res *dbv1alpha1.At
 // and applies it to the resource.
 func (r *AtlasSchemaReconciler) collectRun(ctx context.Context, res *dbv1alpha1.AtlasSchema) (ctrl.Result, error) {
 	st := res.Status.Runner
-	job := &batchv1.Job{}
-	switch err := r.Get(ctx, types.NamespacedName{Namespace: res.Namespace, Name: st.Job}, job); {
+	job, err := r.runJob(ctx, res.Namespace, st.Job)
+	switch {
 	case apierrors.IsNotFound(err):
 		name := st.Job
 		st.Job = ""
@@ -434,13 +466,22 @@ func (r *AtlasSchemaReconciler) collectRun(ctx context.Context, res *dbv1alpha1.
 		// The controller is notified when the Job it owns finishes.
 		return ctrl.Result{}, nil
 	}
-	st.Job = ""
 	out, err := r.readRunResult(ctx, res, job)
+	switch {
+	case errors.Is(err, errRunnerStopping):
+		return ctrl.Result{RequeueAfter: retryDuration}, nil
+	case isTransient(err):
+		// Read the result of the same run again.
+		return ctrl.Result{}, err
+	}
+	st.Job = ""
 	if err != nil {
 		return r.finishRun(res, must2(r.resultErr(res, fmt.Errorf("run %s: %w", job.Name, err), dbv1alpha1.ReasonRunnerFailed)))
 	}
 	for _, e := range out.Events {
-		r.recorder.Event(res, e.Type, e.Reason, e.Message)
+		if (e.Type == corev1.EventTypeNormal || e.Type == corev1.EventTypeWarning) && len(e.Reason) <= 128 && validReason(e.Reason) {
+			r.recorder.Event(res, e.Type, e.Reason, truncate(e.Message, maxEventMessage))
+		}
 	}
 	if err := applyRunStatus(res, &out.Status); err != nil {
 		return r.finishRun(res, must2(r.resultErr(res, fmt.Errorf("run %s reported an invalid status: %w", job.Name, err), dbv1alpha1.ReasonRunnerFailed)))
@@ -448,10 +489,23 @@ func (r *AtlasSchemaReconciler) collectRun(ctx context.Context, res *dbv1alpha1.
 	return r.finishRun(res, ctrl.Result{Requeue: out.Requeue, RequeueAfter: out.RequeueAfter}) //nolint:staticcheck
 }
 
+// runJob returns the Job of the run in progress. A Job created moments ago may
+// not be in the cache yet, so a Job missing from it is read from the API server.
+func (r *AtlasSchemaReconciler) runJob(ctx context.Context, ns, name string) (*batchv1.Job, error) {
+	key, job := types.NamespacedName{Namespace: ns, Name: name}, &batchv1.Job{}
+	err := r.Get(ctx, key, job)
+	if apierrors.IsNotFound(err) {
+		err = r.apiReader.Get(ctx, key, job)
+	}
+	return job, err
+}
+
 // must2 drops the error of a result function that never returns one.
 func must2(r ctrl.Result, _ error) ctrl.Result { return r }
 
 // finishRun records when the resource runs again after the run that just ended.
+// The resource is reconciled again shortly: its status update does not trigger a
+// reconcile, and its inputs may have changed while the run was in progress.
 func (r *AtlasSchemaReconciler) finishRun(res *dbv1alpha1.AtlasSchema, result ctrl.Result) (ctrl.Result, error) {
 	st, now := res.Status.Runner, time.Now()
 	d := result.RequeueAfter
@@ -462,16 +516,12 @@ func (r *AtlasSchemaReconciler) finishRun(res *dbv1alpha1.AtlasSchema, result ct
 		// Back off checking the plan, as each check is a new pod.
 		d = r.pending.delay(client.ObjectKeyFromObject(res), res.Status.PlanURL, now)
 	}
+	st.RetryAt = nil
 	if d > 0 {
 		t := metav1.NewTime(now.Add(d))
 		st.RetryAt = &t
-		return ctrl.Result{RequeueAfter: d}, nil
 	}
-	st.RetryAt = nil
-	if next, ok := nextRun(res); ok {
-		return ctrl.Result{RequeueAfter: max(time.Until(next), 0)}, nil
-	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: recheckDelay}, nil
 }
 
 // checkRunnerServiceAccount returns an error if the runner pod of the resource
@@ -503,7 +553,7 @@ func (r *AtlasSchemaReconciler) checkRunnerServiceAccount(ctx context.Context, r
 // activeRunJob returns the unfinished Job of a run of the resource, if any.
 func (r *AtlasSchemaReconciler) activeRunJob(ctx context.Context, res *dbv1alpha1.AtlasSchema) (*batchv1.Job, error) {
 	jobs := &batchv1.JobList{}
-	if err := r.List(ctx, jobs, client.InNamespace(res.Namespace), client.MatchingLabels{labelRunOwner: res.Name}); err != nil {
+	if err := r.List(ctx, jobs, client.InNamespace(res.Namespace), client.MatchingLabels{labelRunOwner: runOwnerLabel(res.Name)}); err != nil {
 		return nil, transient(err)
 	}
 	for i := range jobs.Items {
@@ -630,12 +680,14 @@ func (r *AtlasSchemaReconciler) runnerJob(res *dbv1alpha1.AtlasSchema, id, fp st
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: annotations},
 				Spec: corev1.PodSpec{
-					RestartPolicy:                corev1.RestartPolicyNever,
-					ServiceAccountName:           rs.ServiceAccountName,
-					AutomountServiceAccountToken: ptr.To(ptr.Deref(rs.AutomountServiceAccountToken, false)),
-					EnableServiceLinks:           ptr.To(false),
-					NodeSelector:                 rs.NodeSelector,
-					Tolerations:                  rs.Tolerations,
+					RestartPolicy: corev1.RestartPolicyNever,
+					// A runner stopped at its deadline still reports its result.
+					TerminationGracePeriodSeconds: ptr.To(runnerGracePeriod),
+					ServiceAccountName:            rs.ServiceAccountName,
+					AutomountServiceAccountToken:  ptr.To(ptr.Deref(rs.AutomountServiceAccountToken, false)),
+					EnableServiceLinks:            ptr.To(false),
+					NodeSelector:                  rs.NodeSelector,
+					Tolerations:                   rs.Tolerations,
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot:   ptr.To(true),
 						RunAsUser:      ptr.To(int64(runnerUser)),
@@ -665,18 +717,28 @@ func (r *AtlasSchemaReconciler) readRunResult(ctx context.Context, res *dbv1alph
 	case isTransient(err):
 		return nil, err
 	case err != nil:
+		pods := &corev1.PodList{}
+		if err := r.List(ctx, pods, client.InNamespace(job.Namespace), client.MatchingLabels{labelRunID: job.Labels[labelRunID]}); err != nil {
+			return nil, transient(err)
+		}
+		// A Job fails at its deadline while its runner may still report the result.
+		// Wait for the runner to stop, for as long as it is allowed to report.
+		if c := jobFinishedCondition(job); c != nil && time.Since(c.LastTransitionTime.Time) < time.Duration(runnerGracePeriod)*time.Second {
+			for i := range pods.Items {
+				if p := &pods.Items[i]; metav1.IsControlledBy(p, job) && !runnerStopped(p) {
+					return nil, errRunnerStopping
+				}
+			}
+		}
 		// Say why the runner ended without a result.
 		msgs := []string{err.Error()}
 		if c := jobCondition(job, batchv1.JobFailed); c != nil {
 			msgs = append(msgs, fmt.Sprintf("the Job failed: %s: %s", c.Reason, c.Message))
 		}
-		pods := &corev1.PodList{}
-		if err := r.List(ctx, pods, client.InNamespace(job.Namespace), client.MatchingLabels{labelRunID: job.Labels[labelRunID]}); err == nil {
-			for i := range pods.Items {
-				if p := &pods.Items[i]; metav1.IsControlledBy(p, job) {
-					if m := terminationMessage(p); m != "" {
-						msgs = append(msgs, fmt.Sprintf("pod %s: %s", p.Name, m))
-					}
+		for i := range pods.Items {
+			if p := &pods.Items[i]; metav1.IsControlledBy(p, job) {
+				if m := terminationMessage(p); m != "" {
+					msgs = append(msgs, fmt.Sprintf("pod %s: %s", p.Name, m))
 				}
 			}
 		}
@@ -687,6 +749,21 @@ func (r *AtlasSchemaReconciler) readRunResult(ctx context.Context, res *dbv1alph
 		return nil, fmt.Errorf("the runner failed: %s", truncate(out.Error, maxRunMessage))
 	}
 	return out, nil
+}
+
+// runnerStopped reports whether the runner container of the pod is stopped.
+func runnerStopped(p *corev1.Pod) bool {
+	switch p.Status.Phase {
+	case corev1.PodSucceeded, corev1.PodFailed, corev1.PodPending:
+		// A pending runner never started, for example as its image could not be pulled.
+		return true
+	}
+	for _, s := range p.Status.ContainerStatuses {
+		if s.Name == runnerContainer {
+			return s.State.Terminated != nil
+		}
+	}
+	return true
 }
 
 // terminationMessage returns the termination state of the runner container.
@@ -763,7 +840,16 @@ func validReason(s string) bool {
 
 // jobFinished reports whether the Job is complete or failed.
 func jobFinished(j *batchv1.Job) bool {
-	return jobCondition(j, batchv1.JobComplete) != nil || jobCondition(j, batchv1.JobFailed) != nil
+	return jobFinishedCondition(j) != nil
+}
+
+// jobFinishedCondition returns the condition that marks the Job as complete or
+// failed, if any.
+func jobFinishedCondition(j *batchv1.Job) *batchv1.JobCondition {
+	if c := jobCondition(j, batchv1.JobComplete); c != nil {
+		return c
+	}
+	return jobCondition(j, batchv1.JobFailed)
 }
 
 // jobCondition returns the condition of the given type if it is true.
@@ -781,9 +867,20 @@ func runLabels(res *dbv1alpha1.AtlasSchema, id string) map[string]string {
 	return map[string]string{
 		"app.kubernetes.io/name":       "atlas-runner",
 		"app.kubernetes.io/managed-by": "atlas-operator",
-		labelRunOwner:                  truncate(res.Name, 63),
+		labelRunOwner:                  runOwnerLabel(res.Name),
 		labelRunID:                     id,
 	}
+}
+
+// runOwnerLabel returns the value of the labelRunOwner label of the runs of the
+// resource with the given name. A label value has at most 63 characters, so a
+// longer name is cut and suffixed with its hash to stay unique.
+func runOwnerLabel(name string) string {
+	if len(name) <= 63 {
+		return name
+	}
+	h := sha256.Sum256([]byte(name))
+	return strings.TrimRight(name[:52], "-.") + "-" + hex.EncodeToString(h[:5])
 }
 
 // runJobName returns the name of the Job of a run. It fits the 63 characters

@@ -15,6 +15,7 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -33,6 +34,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"ariga.io/atlas/atlasexec"
@@ -76,8 +78,15 @@ const (
 	runnerCAFile   = "ca.crt"
 	// resultFile is the key of the result in the result Secret of a run.
 	resultFile = "result.json"
-	// maxResultSize limits the size of a result.
+	// maxResultSize limits the size of a result message received over gRPC.
 	maxResultSize = 4 << 20
+	// maxStoredResult limits the size of a stored result, well under the 1 MiB
+	// limit of a Secret. Results of the runner are much smaller, as it truncates
+	// the messages it reports.
+	maxStoredResult = 512 << 10
+	// serverCertValidity is the validity of the certificate of the results
+	// endpoint. It is renewed at half of it.
+	serverCertValidity = 90 * 24 * time.Hour
 	// runIdentityScheme and runIdentityHost form the URI SAN of a run certificate.
 	runIdentityScheme = "atlasgo"
 	runIdentityHost   = "runner"
@@ -288,30 +297,59 @@ func (p *RunnerPKI) issue(tpl *x509.Certificate) (tls.Certificate, []byte, []byt
 }
 
 // ServerTLS returns the TLS configuration of the results endpoint, serving the
-// given DNS names and IP addresses and requiring a run certificate.
+// given DNS names and IP addresses and requiring a run certificate. The server
+// certificate is renewed while the operator runs.
 func (p *RunnerPKI) ServerTLS(hosts []string) (*tls.Config, error) {
+	sc := &serverCert{pki: p, hosts: hosts}
+	if _, err := sc.get(nil); err != nil {
+		return nil, err
+	}
+	return &tls.Config{
+		GetCertificate: sc.get,
+		ClientAuth:     tls.RequireAndVerifyClientCert,
+		ClientCAs:      certPool(p.pem),
+		MinVersion:     tls.VersionTLS13,
+	}, nil
+}
+
+// serverCert issues the certificate of the results endpoint, and renews it.
+type serverCert struct {
+	pki     *RunnerPKI
+	hosts   []string
+	mu      sync.Mutex
+	cert    *tls.Certificate
+	renewAt time.Time
+}
+
+// get returns the current server certificate. It implements tls.Config.GetCertificate.
+func (s *serverCert) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cert != nil && time.Now().Before(s.renewAt) {
+		return s.cert, nil
+	}
 	tpl := &x509.Certificate{
 		Subject:     pkix.Name{CommonName: "atlas-operator results"},
-		NotAfter:    time.Now().AddDate(1, 0, 0),
+		NotAfter:    time.Now().Add(serverCertValidity),
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	for _, h := range hosts {
+	for _, h := range s.hosts {
 		if ip := net.ParseIP(h); ip != nil {
 			tpl.IPAddresses = append(tpl.IPAddresses, ip)
 		} else {
 			tpl.DNSNames = append(tpl.DNSNames, h)
 		}
 	}
-	pair, _, _, err := p.issue(tpl)
-	if err != nil {
+	pair, _, _, err := s.pki.issue(tpl)
+	switch {
+	case err != nil && s.cert != nil:
+		// Keep serving the current certificate, valid for another half of its validity.
+		return s.cert, nil
+	case err != nil:
 		return nil, err
 	}
-	return &tls.Config{
-		Certificates: []tls.Certificate{pair},
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		ClientCAs:    certPool(p.pem),
-		MinVersion:   tls.VersionTLS13,
-	}, nil
+	s.cert, s.renewAt = &pair, time.Now().Add(serverCertValidity/2)
+	return s.cert, nil
 }
 
 // runCertificate issues the client certificate of a run, valid until notAfter.
@@ -402,10 +440,16 @@ func (s *ResultsServer) report(ctx context.Context, id runIdentity, out *SchemaR
 	case job.Labels[labelRunID] != id.RunID:
 		return status.Error(codes.PermissionDenied, "the Job belongs to another run")
 	}
-	b, err := json.Marshal(out)
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(out); err != nil {
 		return status.Error(codes.InvalidArgument, "invalid result")
 	}
+	if buf.Len() > maxStoredResult {
+		return status.Error(codes.InvalidArgument, "the result is too large")
+	}
+	b := buf.Bytes()
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      resultSecretName(job.Name),
@@ -421,6 +465,10 @@ func (s *ResultsServer) report(ctx context.Context, id runIdentity, out *SchemaR
 	switch err := s.client.Create(ctx, secret); {
 	case apierrors.IsAlreadyExists(err):
 		return status.Error(codes.AlreadyExists, "the run already reported its result")
+	case apierrors.IsInvalid(err), apierrors.IsRequestEntityTooLargeError(err), apierrors.IsBadRequest(err):
+		// Retrying cannot store it.
+		log.FromContext(ctx).Error(err, "unable to store the result of a run", "run", id.String())
+		return status.Error(codes.InvalidArgument, "the result cannot be stored")
 	case err != nil:
 		log.FromContext(ctx).Error(err, "unable to store the result of a run", "run", id.String())
 		return status.Error(codes.Unavailable, "storing the result")
@@ -439,7 +487,7 @@ func readStoredResult(ctx context.Context, r client.Reader, job *batchv1.Job) (*
 		return nil, transient(err)
 	case !metav1.IsControlledBy(s, job) && !isOwnedBy(s, job):
 		return nil, errors.New("the result is not owned by the Job of the run")
-	case len(s.Data[resultFile]) > maxResultSize:
+	case len(s.Data[resultFile]) > maxStoredResult:
 		return nil, errors.New("the result is too large")
 	}
 	out := &SchemaRunResult{}

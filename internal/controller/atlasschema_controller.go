@@ -168,6 +168,11 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		res.SetReconciling("Reconciling")
 		return ctrl.Result{Requeue: true}, nil
 	}
+	// Collect the run in progress before reading the inputs: its result does not
+	// depend on them, and they may no longer be readable.
+	if r.runner != nil && res.Status.Runner != nil && res.Status.Runner.Job != "" {
+		return r.collectRun(ctx, res)
+	}
 	data, err := r.extractData(ctx, res)
 	if err != nil {
 		return r.resultErr(res, err, "ReadSchema")
