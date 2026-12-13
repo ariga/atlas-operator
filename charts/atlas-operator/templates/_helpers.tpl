@@ -61,6 +61,22 @@ Create the name of the service account to use
 {{- end }}
 {{- end }}
 
+{{/*
+Name of the Service runner pods report their results to. A Service name is a
+DNS label of at most 63 characters, so the full name is cut to leave room for
+the suffix.
+*/}}
+{{- define "atlas-operator.resultsServiceName" -}}
+{{- printf "%s-results" (include "atlas-operator.fullname" . | trunc 55 | trimSuffix "-") }}
+{{- end }}
+
+{{/*
+Name of the Secret holding the CA of the runner certificates.
+*/}}
+{{- define "atlas-operator.runnerCASecretName" -}}
+{{- .Values.execution.caSecretName | default (printf "%s-runner-ca" (include "atlas-operator.fullname" .)) }}
+{{- end }}
+
 {{- define "atlas-operator.managerRoleName" -}}
 {{ include "atlas-operator.fullname" . }}-manager-role
 {{- end }}

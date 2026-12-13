@@ -77,6 +77,28 @@ affinity: {}
 # AtlasMigration resource with spec.prewarmDevDB.
 prewarmDevDB: true
 
+# Where the Atlas CLI runs.
+execution:
+  # "in-process" runs the Atlas CLI in the operator pod. "pod" runs it in a
+  # short-lived Job in the namespace of each resource, under the ServiceAccount
+  # the resource names in spec.runner.serviceAccountName (it must carry the label
+  # atlasgo.io/runner=allowed). This lets each resource use its own identity,
+  # for example a cloud IAM role to connect to its database. Only AtlasSchema
+  # supports the pod mode for now.
+  mode: in-process
+  runner:
+    # The runner image. Defaults to the operator image, which contains the runner.
+    image: ""
+    pullPolicy: ""
+  # Runner pods report their results over gRPC with mutual TLS to this port of
+  # the results Service. Allow egress to it from the namespaces of the resources
+  # when they enforce NetworkPolicies.
+  results:
+    port: 9443
+  # The Secret holding the CA of the runner certificates. The operator creates it
+  # in its namespace on first start.
+  caSecretName: ""
+
 # Enable this to allow custom project configuration
 # Warning: This setting enables users to use the `external` and `sql` data sources
 # which can be used to execute arbitrary commands and queries. Use with caution.

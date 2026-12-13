@@ -8804,6 +8804,171 @@ spec:
                   PrewarmDevDB controls whether the automatically managed dev DB should be kept warm after reconciliation.
                   If not specified, the operator-wide default is used.
                 type: boolean
+              runner:
+                description: |-
+                  Runner configures the pod that runs the Atlas CLI when the operator runs in
+                  pod execution mode.
+                properties:
+                  activeDeadlineSeconds:
+                    description: ActiveDeadlineSeconds bounds the duration of a run.
+                      Defaults to 3600.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  automountServiceAccountToken:
+                    description: |-
+                      AutomountServiceAccountToken mounts the Kubernetes API token of the
+                      ServiceAccount in the runner pod. The Atlas CLI does not need it, and cloud
+                      workload identities (IRSA, EKS Pod Identity, GKE and Azure Workload Identity)
+                      work without it. Defaults to false.
+                    type: boolean
+                  homeVolumeClaim:
+                    description: |-
+                      HomeVolumeClaim is the name of a PersistentVolumeClaim in the namespace of
+                      the resource, mounted as the HOME of the Atlas CLI. Each resource uses its own
+                      sub-path of the volume. Use it to keep the Atlas Cloud offline grant between
+                      runs, so runs keep working while Atlas Cloud is unreachable. By default, the
+                      HOME is an empty directory that lives as long as the run.
+                    type: string
+                  metadata:
+                    description: |-
+                      Metadata contains labels and annotations added to the runner pod, for
+                      example the annotations a cloud workload identity webhook requires.
+                    properties:
+                      annotations:
+                        additionalProperties:
+                          type: string
+                        description: Annotations are additional annotations of the
+                          runner pod.
+                        type: object
+                      labels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          Labels are additional labels of the runner pod. Labels set by the operator
+                          take precedence.
+                        type: object
+                    type: object
+                  nodeSelector:
+                    additionalProperties:
+                      type: string
+                    description: NodeSelector constrains the nodes the runner pod
+                      is scheduled on.
+                    type: object
+                  resources:
+                    description: Resources sets the compute resources of the runner
+                      container.
+                    properties:
+                      claims:
+                        description: |-
+                          Claims lists the names of resources, defined in spec.resourceClaims,
+                          that are used by this container.
+
+                          This field depends on the
+                          DynamicResourceAllocation feature gate.
+
+                          This field is immutable. It can only be set for containers.
+                        items:
+                          description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                          properties:
+                            name:
+                              description: |-
+                                Name must match the name of one entry in pod.spec.resourceClaims of
+                                the Pod where this field is used. It makes that resource available
+                                inside a container.
+                              type: string
+                            request:
+                              description: |-
+                                Request is the name chosen for a request in the referenced claim.
+                                If empty, everything from the claim is made available, otherwise
+                                only the result of this request.
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                      limits:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Limits describes the maximum amount of compute resources allowed.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                      requests:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Requests describes the minimum amount of compute resources required.
+                          If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                          otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                    type: object
+                  resyncInterval:
+                    description: |-
+                      ResyncInterval starts a new run after this interval even when the inputs of
+                      the resource did not change, for example to revert manual changes made to the
+                      database. By default, a run starts only when the inputs change or a failed
+                      run is retried.
+                    type: string
+                  serviceAccountName:
+                    description: |-
+                      ServiceAccountName is the ServiceAccount the runner pod runs as, for example
+                      one bound to a cloud IAM role used to connect to the database. The
+                      ServiceAccount must carry the label "atlasgo.io/runner: allowed". If not set,
+                      the "default" ServiceAccount of the namespace is used.
+                    type: string
+                  tolerations:
+                    description: Tolerations of the runner pod.
+                    items:
+                      description: |-
+                        The pod this Toleration is attached to tolerates any taint that matches
+                        the triple <key,value,effect> using the matching operator <operator>.
+                      properties:
+                        effect:
+                          description: |-
+                            Effect indicates the taint effect to match. Empty means match all taint effects.
+                            When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                          type: string
+                        key:
+                          description: |-
+                            Key is the taint key that the toleration applies to. Empty means match all taint keys.
+                            If the key is empty, operator must be Exists; this combination means to match all values and all keys.
+                          type: string
+                        operator:
+                          description: |-
+                            Operator represents a key's relationship to the value.
+                            Valid operators are Exists and Equal. Defaults to Equal.
+                            Exists is equivalent to wildcard for value, so that a pod can
+                            tolerate all taints of a particular category.
+                          type: string
+                        tolerationSeconds:
+                          description: |-
+                            TolerationSeconds represents the period of time the toleration (which must be
+                            of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,
+                            it is not set, which means tolerate the taint forever (do not evict). Zero and
+                            negative values will be treated as 0 (evict immediately) by the system.
+                          format: int64
+                          type: integer
+                        value:
+                          description: |-
+                            Value is the taint value the toleration matches to.
+                            If the operator is Exists, the value should be empty, otherwise just a regular string.
+                          type: string
+                      type: object
+                    type: array
+                type: object
               schema:
                 description: Desired Schema of the target.
                 properties:
@@ -9040,6 +9205,30 @@ spec:
               planURL:
                 description: PlanURL is the URL of the schema plan to apply.
                 type: string
+              runner:
+                description: Runner is the state of the runs in pod execution mode.
+                properties:
+                  fingerprint:
+                    description: |-
+                      Fingerprint identifies the inputs of the last run. A new run starts when the
+                      inputs of the resource no longer match it.
+                    type: string
+                  job:
+                    description: |-
+                      Job is the name of the Job of the run in progress. It is empty when no run is
+                      in progress.
+                    type: string
+                  lastRunTime:
+                    description: LastRunTime is when the last run started.
+                    format: date-time
+                    type: string
+                  retryAt:
+                    description: |-
+                      RetryAt is when the last run asked to run again, for example to retry a
+                      failure or to check a schema plan waiting for approval.
+                    format: date-time
+                    type: string
+                type: object
             type: object
         type: object
     served: true

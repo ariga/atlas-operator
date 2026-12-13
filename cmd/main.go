@@ -16,10 +16,12 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -34,6 +36,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -83,6 +86,29 @@ const (
 	// directory in a Secret it owns, so it needs get/create/update on Secrets in the
 	// namespaces it manages regardless of this setting.
 	envWatchSecrets = "WATCH_SECRETS"
+	// envExecutionMode sets where the Atlas CLI runs: "in-process" (the default)
+	// runs it in the controller process, "pod" runs it in a runner pod in the
+	// namespace of each resource. Only AtlasSchema supports the pod mode for now.
+	envExecutionMode = "EXECUTION_MODE"
+	// envRunnerImage is the image of the runner pods in pod execution mode.
+	envRunnerImage = "RUNNER_IMAGE"
+	// envRunnerImagePullPolicy is the pull policy of the runner image.
+	envRunnerImagePullPolicy = "RUNNER_IMAGE_PULL_POLICY"
+	// envRunnerResultsAddress is the host:port runner pods report their results
+	// to: the results Service of the operator.
+	envRunnerResultsAddress = "RUNNER_RESULTS_ADDRESS"
+	// envResultsBindAddress is the address the results endpoint listens on.
+	envResultsBindAddress = "RESULTS_BIND_ADDRESS"
+	// envRunnerCASecret is the Secret, in the namespace of the operator, holding
+	// the CA of the runner certificates. It is created on first use.
+	envRunnerCASecret = "RUNNER_CA_SECRET"
+	// envPodNamespace is the namespace of the operator.
+	envPodNamespace = "POD_NAMESPACE"
+)
+
+const (
+	executionInProcess = "in-process"
+	executionPod       = "pod"
 )
 
 func init() {
@@ -224,9 +250,22 @@ func main() {
 	}
 	prewarmDevDB := getPrewarmDevDBEnv()
 	allowCustomConfig := getAllowCustomConfigEnv()
+	runnerOpts, err := getRunnerOptions()
+	if err != nil {
+		setupLog.Error(err, "invalid execution mode configuration")
+		os.Exit(1)
+	}
 	// Setup controller for AtlasSchema
 	schemaController := controller.NewAtlasSchemaReconciler(mgr, prewarmDevDB)
 	schemaController.SetAtlasClient(controller.NewAtlasExec)
+	if runnerOpts != nil {
+		if err := setupRunnerResults(mgr, runnerOpts); err != nil {
+			setupLog.Error(err, "unable to set up the results endpoint of runner pods")
+			os.Exit(1)
+		}
+		schemaController.UseRunnerPods(*runnerOpts)
+		setupLog.Info("running the Atlas CLI of AtlasSchema resources in runner pods", "image", runnerOpts.Image)
+	}
 	if allowCustomConfig {
 		schemaController.AllowCustomConfig()
 	}
@@ -418,6 +457,66 @@ func getAllowCustomConfigEnv() bool {
 		os.Exit(1)
 	}
 	return allowsCustomConfig
+}
+
+// getRunnerOptions returns the runner options of the pod execution mode, or nil
+// in the in-process execution mode.
+func getRunnerOptions() (*controller.RunnerOptions, error) {
+	switch mode := os.Getenv(envExecutionMode); mode {
+	case "", executionInProcess:
+		return nil, nil
+	case executionPod:
+		image := os.Getenv(envRunnerImage)
+		if image == "" {
+			return nil, fmt.Errorf("%s must be set when %s=%s", envRunnerImage, envExecutionMode, executionPod)
+		}
+		policy := corev1.PullPolicy(os.Getenv(envRunnerImagePullPolicy))
+		switch policy {
+		case "", corev1.PullAlways, corev1.PullIfNotPresent, corev1.PullNever:
+		default:
+			return nil, fmt.Errorf("invalid value %q for %s", policy, envRunnerImagePullPolicy)
+		}
+		addr := os.Getenv(envRunnerResultsAddress)
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			return nil, fmt.Errorf("%s must be the host:port of the results Service: %w", envRunnerResultsAddress, err)
+		}
+		return &controller.RunnerOptions{Image: image, ImagePullPolicy: policy, ResultsAddress: addr}, nil
+	default:
+		return nil, fmt.Errorf("invalid value %q for %s, expected %q or %q", mode, envExecutionMode, executionInProcess, executionPod)
+	}
+}
+
+// setupRunnerResults loads the CA of the runner certificates and adds the
+// results endpoint of runner pods to the manager.
+func setupRunnerResults(mgr ctrl.Manager, o *controller.RunnerOptions) error {
+	ns := os.Getenv(envPodNamespace)
+	if ns == "" {
+		return fmt.Errorf("%s must be set in pod execution mode", envPodNamespace)
+	}
+	name := cmp.Or(os.Getenv(envRunnerCASecret), "atlas-operator-runner-ca")
+	// The manager cache is not started yet.
+	c, err := client.New(mgr.GetConfig(), client.Options{Scheme: mgr.GetScheme()})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pki, err := controller.LoadOrCreateRunnerPKI(ctx, c, types.NamespacedName{Namespace: ns, Name: name})
+	if err != nil {
+		return err
+	}
+	host, _, _ := net.SplitHostPort(o.ResultsAddress)
+	hosts := []string{host}
+	if strings.HasSuffix(host, ".svc") {
+		hosts = append(hosts, host+".cluster.local")
+	}
+	tlsConfig, err := pki.ServerTLS(hosts)
+	if err != nil {
+		return err
+	}
+	o.PKI = pki
+	bind := cmp.Or(os.Getenv(envResultsBindAddress), ":9443")
+	return mgr.Add(controller.NewResultsServer(bind, tlsConfig, mgr.GetClient(), mgr.GetAPIReader(), mgr.GetScheme()))
 }
 
 // getWatchSecretsEnv returns the value of the env var WATCH_SECRETS.

@@ -49,6 +49,10 @@ profiles:
           image:
             repository: controller
             tag: v0.0.1-local-k8s
+          # See config/customconfig: leave resources labelled for a scoped
+          # operator to it.
+          labelSelector:
+            - "e2e.atlasgo.io/operator!=scoped"
           extraEnvs:
             - name: MSSQL_ACCEPT_EULA
               value: "Y"

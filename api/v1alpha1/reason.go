@@ -72,6 +72,14 @@ const (
 	ReasonWithinPolicy         = "WithinPolicy"
 	ReasonPolicyViolated       = "PolicyViolated"
 	ReasonReportStale          = "ReportStale"
+	// ReasonRunnerServiceAccountNotAllowed represents the reason for a runner
+	// ServiceAccount that does not carry the label allowing runner pods to use it.
+	ReasonRunnerServiceAccountNotAllowed = "RunnerServiceAccountNotAllowed"
+	// ReasonRunnerFailed represents the reason for a runner pod that ended without
+	// reporting a valid result.
+	ReasonRunnerFailed = "RunnerFailed"
+	// ReasonCreatingRunner represents the reason for an error creating the Job of a run.
+	ReasonCreatingRunner = "CreatingRunner"
 	// Event-only reasons of the AtlasSecurityScan controller.
 	EventTriggerNotFound = "TriggerNotFound"
 	EventMissedSchedule  = "MissedSchedule"

@@ -59,6 +59,29 @@ rules:
   - get
   - list
   - watch
+{{- if eq .Values.execution.mode "pod" }}
+# Pod execution mode: the operator runs the Atlas CLI in Jobs in the namespace
+# of each resource, and checks that the ServiceAccount a resource names is
+# allowed to run them. Runs report their results to the results Service, which
+# stores them in Secrets owned by the Jobs (see secrets above, or grant
+# get/create on secrets in the managed namespaces).
+- apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  verbs:
+  - get
+{{- end }}
 - apiGroups:
   - db.atlasgo.io
   resources:

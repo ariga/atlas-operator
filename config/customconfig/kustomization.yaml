@@ -28,3 +28,10 @@ patches:
       value:
         name: ALLOW_CUSTOM_CONFIG
         value: "true"
+    # Leave the resources labelled for a scoped operator to it: e2e scripts that
+    # install their own operator (e.g., in pod execution mode) label their
+    # resources e2e.atlasgo.io/operator=scoped. "!=" also matches the resources
+    # without the label, so every other script is unaffected.
+    - op: add
+      path: "/spec/template/spec/containers/0/args/-"
+      value: "--label-selector=e2e.atlasgo.io/operator!=scoped"
