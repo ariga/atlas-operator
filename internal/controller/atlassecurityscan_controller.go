@@ -146,6 +146,9 @@ func (r *AtlasSecurityScanReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	// A write that fails is returned, so the workqueue retries it: a resource with
 	// no schedule is otherwise never woken, and its status would stay stale.
 	defer func() {
+		// The manager cancels ctx on shutdown: write with a context that outlives it.
+		ctx, cancel := detach(ctx)
+		defer cancel()
 		if uerr := r.writeStatus(ctx, res); uerr != nil {
 			err = errors.Join(err, uerr)
 		}
@@ -653,6 +656,11 @@ func (r *AtlasSecurityScanReconciler) wake(res *dbv1alpha1.AtlasSecurityScan, sc
 // The cause goes to the log only: CLI and driver errors carry the resolved
 // address of a Secret-held host, which status and Events must not.
 func (r *AtlasSecurityScanReconciler) fail(ctx context.Context, res *dbv1alpha1.AtlasSecurityScan, sched cron.Schedule, snap *scanSnapshot, reason string, cause error) ctrl.Result {
+	if interrupted(ctx) {
+		// The attempt stays open and the next start closes it as interrupted,
+		// without a failure: see interrupted.
+		return ctrl.Result{}
+	}
 	res.Status.Failed++
 	msg := failureText(reason, res.Status.Failed, res.BackoffLimit())
 	closeAttempt(res, r.now(), dbv1alpha1.ScanFailed, msg)

@@ -116,6 +116,15 @@ func (r *AtlasMigrationReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	defer func() {
+		// An interrupted run records nothing, see interrupted.
+		if errors.Is(err, errInterrupted) {
+			err = nil
+			return
+		}
+		// One that finished before the signal is written with a context that
+		// outlives it.
+		ctx, cancel := detach(ctx)
+		defer cancel()
 		// At the end of reconcile, update the status of the resource base on the error
 		if err != nil {
 			r.recordErrEvent(res, err)
@@ -288,41 +297,41 @@ func (r *AtlasMigrationReconciler) reconcile(ctx context.Context, res *dbv1alpha
 		if errors.Is(err, errRequeue) {
 			return ctrl.Result{Requeue: true}, nil
 		}
-		return r.resultErr(res, err, dbv1alpha1.ReasonReadingMigrationData)
+		return r.resultErr(ctx, res, err, dbv1alpha1.ReasonReadingMigrationData)
 	}
 
 	// Build the working directory and Atlas client without a dev database, so
 	// we can run `migrate status` first. When there are no pending migrations,
 	// the loop exits early and avoids the cost of spinning up a dev database.
 	if err := s.workingDir(ctx); err != nil {
-		return r.resultErr(res, err, dbv1alpha1.ReasonReadingMigrationData)
+		return r.resultErr(ctx, res, err, dbv1alpha1.ReasonReadingMigrationData)
 	}
 
 	if err := s.atlasClient(ctx); err != nil {
-		return r.resultErr(res, err, dbv1alpha1.ReasonCreatingAtlasClient)
+		return r.resultErr(ctx, res, err, dbv1alpha1.ReasonCreatingAtlasClient)
 	}
 
 	if err := s.login(ctx); err != nil {
-		return r.resultErr(res, err, dbv1alpha1.ReasonLogin)
+		return r.resultErr(ctx, res, err, dbv1alpha1.ReasonLogin)
 	}
 
 	if err := s.whoAmI(ctx); err != nil {
-		return r.resultErr(res, err, dbv1alpha1.ReasonWhoAmI)
+		return r.resultErr(ctx, res, err, dbv1alpha1.ReasonWhoAmI)
 	}
 
 	if err := s.migrateStatus(ctx); err != nil {
-		return r.resultErr(res, err, dbv1alpha1.ReasonMigrating)
+		return r.resultErr(ctx, res, err, dbv1alpha1.ReasonMigrating)
 	}
 
 	if err := s.applyChanges(ctx); err != nil {
 		if p, ok := errors.AsType[*pendingError](err); ok {
-			return r.resultPending(res, p.reason, p.message)
+			return r.resultPending(ctx, res, p.reason, p.message)
 		}
-		return r.resultErr(res, err, dbv1alpha1.ReasonMigrating)
+		return r.resultErr(ctx, res, err, dbv1alpha1.ReasonMigrating)
 	}
 
 	if err := s.storeDirState(ctx); err != nil {
-		return r.resultErr(res, err, dbv1alpha1.ReasonStoringDirState)
+		return r.resultErr(ctx, res, err, dbv1alpha1.ReasonStoringDirState)
 	}
 
 	return ctrl.Result{}, nil
@@ -813,17 +822,20 @@ func (r *AtlasMigrationReconciler) recordErrEvent(res *dbv1alpha1.AtlasMigration
 	case isTransient(err):
 		reason = "TransientErr"
 	}
-	r.recorder.Event(res, corev1.EventTypeWarning, reason, strings.TrimSpace(err.Error()))
+	r.recorder.Event(res, corev1.EventTypeWarning, reason, strings.TrimSpace(cliMessage(err)))
 }
 
 func (r *AtlasMigrationReconciler) resultErr(
-	res *dbv1alpha1.AtlasMigration, err error, reason string,
+	ctx context.Context, res *dbv1alpha1.AtlasMigration, err error, reason string,
 ) (ctrl.Result, error) {
+	if interrupted(ctx) {
+		return ctrl.Result{}, errInterrupted
+	}
 	if e, ok := errors.AsType[reasoner](err); ok {
 		reason = e.Reason()
 	}
 	err = transient(err)
-	res.SetNotReady(reason, err.Error())
+	res.SetNotReady(reason, cliMessage(err))
 	r.recordErrEvent(res, err)
 	if res.IsExceedBackoffLimit() {
 		r.recorder.Event(res, corev1.EventTypeWarning, "BackoffLimitExceeded", "backoff limit exceeded")
@@ -833,7 +845,10 @@ func (r *AtlasMigrationReconciler) resultErr(
 }
 
 func (r *AtlasMigrationReconciler) resultPending(
-	res *dbv1alpha1.AtlasMigration, reason, message string) (ctrl.Result, error) {
+	ctx context.Context, res *dbv1alpha1.AtlasMigration, reason, message string) (ctrl.Result, error) {
+	if interrupted(ctx) {
+		return ctrl.Result{}, errInterrupted
+	}
 	res.SetNotReady(reason, message)
 	r.recorder.Event(res, corev1.EventTypeWarning, reason, message)
 	return ctrl.Result{

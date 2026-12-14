@@ -44,6 +44,53 @@ import (
 
 const defaultEnvName = "kubernetes"
 
+// statusWriteTimeout bounds the final status write of a reconcile.
+const statusWriteTimeout = 5 * time.Second
+
+// detach returns a context that outlives the cancellation of ctx. The manager
+// cancels the reconcile context on shutdown, and a status write made with it
+// fails on the client side, before any request reaches the API server.
+func detach(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), statusWriteTimeout)
+}
+
+// interrupted reports whether ctx was cancelled, as the manager does on
+// shutdown. A deadline is not an interruption.
+//
+// The CLI is asked to stop with SIGTERM when its context is cancelled, and it
+// rolls its work back. A run that was interrupted records nothing: no failure,
+// no Event and no status, so the resource stays as it was last written and the
+// next start resumes from it. A run that finished before the signal is still
+// written, see detach.
+func interrupted(ctx context.Context) bool {
+	return errors.Is(ctx.Err(), context.Canceled)
+}
+
+// errInterrupted is what the result of an interrupted run returns in place of
+// its failure. The Reconcile that gets it drops it and writes nothing.
+var errInterrupted = errors.New("interrupted")
+
+// interruptNotice is what the CLI prints to stdout when it gets SIGTERM,
+// ahead of its report.
+const interruptNotice = "interrupt received, wait for exit or ^C to terminate"
+
+// cliMessage returns the text of an error for a status or an Event.
+//
+// The message of an atlasexec.Error is its stderr, or its stdout when stderr is
+// empty. A CLI stopped by a signal other than the shutdown, such as a deadline,
+// prints the notice and then its whole JSON report to stdout, which carries the
+// resolved host and the statements of the run. Such an error gets a fixed text.
+func cliMessage(err error) string {
+	if e, ok := errors.AsType[*atlasexec.Error](err); ok &&
+		e.Stderr == "" && strings.HasPrefix(strings.TrimSpace(e.Stdout), interruptNotice) {
+		return interruptedText
+	}
+	return err.Error()
+}
+
+// interruptedText stands for the report of a CLI that was stopped.
+const interruptedText = "the Atlas CLI was interrupted before it finished"
+
 type (
 	Manager interface {
 		GetClient() client.Client

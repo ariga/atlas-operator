@@ -119,6 +119,15 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	defer func() {
+		// An interrupted run records nothing, see interrupted.
+		if errors.Is(err, errInterrupted) {
+			err = nil
+			return
+		}
+		// One that finished before the signal is written with a context that
+		// outlives it.
+		ctx, cancel := detach(ctx)
+		defer cancel()
 		// Stop tracking the resource once its plan is no longer waiting for approval.
 		if c := meta.FindStatusCondition(res.Status.Conditions, "Ready"); c == nil || c.Reason != dbv1alpha1.ReasonApprovalPending {
 			r.pending.reset(req.NamespacedName)
@@ -147,10 +156,10 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 	data, err := r.extractData(ctx, res)
 	if err != nil {
-		return r.resultErr(res, err, "ReadSchema")
+		return r.resultErr(ctx, res, err, "ReadSchema")
 	}
 	if data.hasTargets() {
-		return r.resultErr(res, errors.New("multiple targets are not supported"), "ReadSchema")
+		return r.resultErr(ctx, res, errors.New("multiple targets are not supported"), "ReadSchema")
 	}
 	opts := []atlasexec.Option{atlasexec.WithAtlasHCL(data.render)}
 	if u := data.Desired; u != nil && u.Scheme == dbv1alpha1.SchemaTypeFile {
@@ -174,13 +183,13 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		data.DevURL, err = r.devDB.devURL(ctx, res, *data.URL, res.Spec.DevDB, data.DevURL)
 	}
 	if err != nil {
-		return r.resultPending(res, dbv1alpha1.ReasonGettingDevDB, err.Error())
+		return r.resultPending(ctx, res, dbv1alpha1.ReasonGettingDevDB, err.Error())
 	}
 	// Create a working directory for the Atlas CLI
 	// The working directory contains the atlas.hcl config.
 	wd, err := atlasexec.NewWorkingDir(opts...)
 	if err != nil {
-		return r.resultErr(res, err, dbv1alpha1.ReasonCreatingWorkingDir)
+		return r.resultErr(ctx, res, err, dbv1alpha1.ReasonCreatingWorkingDir)
 	}
 	defer wd.Close()
 	// This function will be used to edit and re-render the atlas.hcl file in the working directory.
@@ -195,11 +204,11 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 	cli, err := r.atlasClient(wd.Path(), data.Cloud, filepath.Join(res.Namespace, res.Name))
 	if err != nil {
-		return r.resultErr(res, err, dbv1alpha1.ReasonCreatingAtlasClient)
+		return r.resultErr(ctx, res, err, dbv1alpha1.ReasonCreatingAtlasClient)
 	}
 	if data.Cloud != nil && data.Cloud.Token != "" {
 		if err := cli.Login(ctx, &atlasexec.LoginParams{Token: data.Cloud.Token, GrantOnly: true}); err != nil {
-			return r.resultErr(res, err, dbv1alpha1.ReasonLogin)
+			return r.resultErr(ctx, res, err, dbv1alpha1.ReasonLogin)
 		}
 	}
 	// On retries, clean the dev database before the first command that uses it.
@@ -215,7 +224,7 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		Vars:   data.Vars,
 	})
 	if err != nil {
-		return r.resultErr(res, err, "CalculatingHash")
+		return r.resultErr(ctx, res, err, "CalculatingHash")
 	}
 	// We need to update the ready condition immediately before doing
 	// any heavy jobs if the hash is different from the last applied.
@@ -233,17 +242,17 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	case errors.Is(err, atlasexec.ErrRequireLogin):
 		log.Info("the resource is not connected to Atlas Cloud")
 		if data.Config != nil {
-			return r.resultErr(res, err, dbv1alpha1.ReasonWhoAmI)
+			return r.resultErr(ctx, res, err, dbv1alpha1.ReasonWhoAmI)
 		}
 	case err != nil:
-		res.SetNotReady(dbv1alpha1.ReasonWhoAmI, err.Error())
+		res.SetNotReady(dbv1alpha1.ReasonWhoAmI, cliMessage(err))
 	default:
 		log.Info("the resource is connected to Atlas Cloud", "org", whoami.Org)
 	}
 	var reports []*atlasexec.SchemaApply
 	shouldLint, err := data.shouldLint()
 	if err != nil {
-		return r.resultErr(res, err, "LintPolicyError")
+		return r.resultErr(ctx, res, err, "LintPolicyError")
 	}
 	switch desiredURL := data.targetURL(); {
 	// The resource is connected to Atlas Cloud.
@@ -253,7 +262,7 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			m.setLintReview(dbv1alpha1.LintReviewError, false)
 		})
 		if err != nil {
-			return r.resultErr(res, err, "ModifyingAtlasHCL")
+			return r.resultErr(ctx, res, err, "ModifyingAtlasHCL")
 		}
 		params := &atlasexec.SchemaApplyParams{
 			Env:    data.EnvName,
@@ -280,7 +289,7 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 					Vars:   data.Vars,
 				})
 				if err != nil {
-					return r.resultCLIErr(res, err, "SchemaInspect")
+					return r.resultCLIErr(ctx, res, err, "SchemaInspect")
 				}
 				log.Info("schema is a file, pushing the schema to Atlas Cloud")
 				state, err := cli.SchemaPush(ctx, &atlasexec.SchemaPushParams{
@@ -291,7 +300,7 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 					Vars: data.Vars,
 				})
 				if err != nil {
-					return r.resultCLIErr(res, err, "SchemaPush")
+					return r.resultCLIErr(ctx, res, err, "SchemaPush")
 				}
 				desiredURL = state.URL
 			}
@@ -316,12 +325,12 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			case err != nil:
 				reason, msg := "SchemaPlan", err.Error()
 				r.recorder.Event(res, corev1.EventTypeWarning, reason, msg)
-				return r.resultCLIErr(res, err, reason)
+				return r.resultCLIErr(ctx, res, err, reason)
 			default:
 				log.Info("created a new schema plan", "plan", plan.File.URL, "desiredURL", desiredURL)
 				res.Status.PlanURL = plan.File.URL
 				res.Status.PlanLink = plan.File.Link
-				return r.resultPending(res, dbv1alpha1.ReasonApprovalPending, "Schema plan is waiting for approval")
+				return r.resultPending(ctx, res, dbv1alpha1.ReasonApprovalPending, "Schema plan is waiting for approval")
 			}
 		}
 		// List the schema plans to check if there are any plans.
@@ -333,7 +342,7 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			Vars: data.Vars,
 		}); {
 		case err != nil:
-			return r.resultCLIErr(res, err, "ListingPlans")
+			return r.resultCLIErr(ctx, res, err, "ListingPlans")
 		// There are multiple pending plans. This is an unexpected state.
 		case len(plans) > 1:
 			planURLs := make([]string, 0, len(plans))
@@ -341,7 +350,7 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				planURLs = append(planURLs, p.URL)
 			}
 			log.Info("multiple schema plans found", "plans", planURLs)
-			return r.resultCLIErr(res, fmt.Errorf("multiple schema plans found: %s", strings.Join(planURLs, ", ")), "ListingPlans")
+			return r.resultCLIErr(ctx, res, fmt.Errorf("multiple schema plans found: %s", strings.Join(planURLs, ", ")), "ListingPlans")
 		// There are no pending plans, but Atlas has been asked to review the changes ALWAYS.
 		case len(plans) == 0 && data.Policy.Lint.Review == dbv1alpha1.LintReviewAlways:
 			log.Info("no plans was found", "toHash", hash)
@@ -378,7 +387,7 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		if err = editAtlasHCL(func(m *managedData) {
 			m.enableDestructive(true)
 		}); err != nil {
-			return r.resultErr(res, err, "ModifyingAtlasHCL")
+			return r.resultErr(ctx, res, err, "ModifyingAtlasHCL")
 		}
 		err = r.lint(ctx, wd, data, data.Vars, res.Namespace, res.Name)
 		switch d := (*destructiveErr)(nil); {
@@ -389,13 +398,13 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			// Don't requeue destructive errors.
 			return ctrl.Result{}, nil
 		case err != nil:
-			return r.resultCLIErr(res, err, "VerifyingFirstRun")
+			return r.resultCLIErr(ctx, res, err, "VerifyingFirstRun")
 		}
 		// Revert the destructive linting policy back to the original value.
 		if err = editAtlasHCL(func(m *managedData) {
 			m.Policy.Lint.Destructive.Error = false
 		}); err != nil {
-			return r.resultErr(res, err, "ModifyingAtlasHCL")
+			return r.resultErr(ctx, res, err, "ModifyingAtlasHCL")
 		}
 		reports, err = r.schemaApply(ctx, cli, res, &atlasexec.SchemaApplyParams{
 			Env:         data.EnvName,
@@ -407,7 +416,7 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// Run the linting policy.
 	case shouldLint:
 		if err = r.lint(ctx, wd, data, nil, res.Namespace, res.Name); err != nil {
-			return r.resultCLIErr(res, err, "LintPolicyError")
+			return r.resultCLIErr(ctx, res, err, "LintPolicyError")
 		}
 		reports, err = r.schemaApply(ctx, cli, res, &atlasexec.SchemaApplyParams{
 			Env:         data.EnvName,
@@ -427,14 +436,14 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		})
 	}
 	if err != nil {
-		return r.resultCLIErr(res, err, "ApplyingSchema")
+		return r.resultCLIErr(ctx, res, err, "ApplyingSchema")
 	}
 	s := dbv1alpha1.AtlasSchemaStatus{
 		LastApplied:  time.Now().Unix(),
 		ObservedHash: hash,
 	}
 	if len(reports) != 1 {
-		return r.resultErr(res, fmt.Errorf("unexpected number of reports: %d", len(reports)), "ApplyingSchema")
+		return r.resultErr(ctx, res, fmt.Errorf("unexpected number of reports: %d", len(reports)), "ApplyingSchema")
 	}
 	log.Info("schema changes are applied", "applied", len(reports[0].Changes.Applied))
 	// Truncate the applied and pending changes to 1024 bytes.
@@ -620,14 +629,17 @@ func (r *AtlasSchemaReconciler) recordErrEvent(res *dbv1alpha1.AtlasSchema, err 
 	if isTransient(err) {
 		reason = "TransientErr"
 	}
-	r.recorder.Event(res, corev1.EventTypeWarning, reason, strings.TrimSpace(err.Error()))
+	r.recorder.Event(res, corev1.EventTypeWarning, reason, strings.TrimSpace(cliMessage(err)))
 }
 
 func (r *AtlasSchemaReconciler) resultErr(
-	res *dbv1alpha1.AtlasSchema, err error, reason string,
+	ctx context.Context, res *dbv1alpha1.AtlasSchema, err error, reason string,
 ) (ctrl.Result, error) {
+	if interrupted(ctx) {
+		return ctrl.Result{}, errInterrupted
+	}
 	err = transient(err)
-	res.SetNotReady(reason, err.Error())
+	res.SetNotReady(reason, cliMessage(err))
 	r.recordErrEvent(res, err)
 	if res.IsExceedBackoffLimit() {
 		r.recorder.Event(res, corev1.EventTypeWarning, "BackoffLimitExceeded", "backoff limit exceeded")
@@ -637,9 +649,12 @@ func (r *AtlasSchemaReconciler) resultErr(
 }
 
 func (r *AtlasSchemaReconciler) resultCLIErr(
-	res *dbv1alpha1.AtlasSchema, err error, reason string,
+	ctx context.Context, res *dbv1alpha1.AtlasSchema, err error, reason string,
 ) (ctrl.Result, error) {
-	res.SetNotReady(reason, err.Error())
+	if interrupted(ctx) {
+		return ctrl.Result{}, errInterrupted
+	}
+	res.SetNotReady(reason, cliMessage(err))
 	r.recordErrEvent(res, err)
 	if res.IsExceedBackoffLimit() {
 		r.recorder.Event(res, corev1.EventTypeWarning, "BackoffLimitExceeded", "Backoff limit exceeded")
@@ -652,8 +667,11 @@ func (r *AtlasSchemaReconciler) resultCLIErr(
 // the request after 5 seconds, or with a growing delay while the schema
 // plan is waiting for approval.
 func (r *AtlasSchemaReconciler) resultPending(
-	res *dbv1alpha1.AtlasSchema, reason, message string,
+	ctx context.Context, res *dbv1alpha1.AtlasSchema, reason, message string,
 ) (ctrl.Result, error) {
+	if interrupted(ctx) {
+		return ctrl.Result{}, errInterrupted
+	}
 	delay := retryDuration
 	if reason == dbv1alpha1.ReasonApprovalPending {
 		delay = r.pending.delay(client.ObjectKeyFromObject(res), res.Status.PlanURL, time.Now())

@@ -1139,24 +1139,24 @@ func TestResultPending(t *testing.T) {
 	// A plan that just started waiting for approval polls after retryDuration,
 	// regardless of the condition's LastTransitionTime.
 	for range 2 {
-		result, err := r.resultPending(res, dbv1alpha1.ReasonApprovalPending, "")
+		result, err := r.resultPending(context.Background(), res, dbv1alpha1.ReasonApprovalPending, "")
 		require.NoError(t, err)
 		require.Equal(t, retryDuration, result.RequeueAfter)
 	}
 	// A plan that has been waiting for an hour backs off to the cap.
 	key := client.ObjectKeyFromObject(res)
 	r.pending.entries[key] = pendingEntry{key: res.Status.PlanURL, since: time.Now().Add(-time.Hour)}
-	result, err := r.resultPending(res, dbv1alpha1.ReasonApprovalPending, "")
+	result, err := r.resultPending(context.Background(), res, dbv1alpha1.ReasonApprovalPending, "")
 	require.NoError(t, err)
 	require.Equal(t, maxPendingDuration, result.RequeueAfter)
 	// A new plan starts again from retryDuration.
 	res.Status.PlanURL = "atlas://repo/plans/2"
-	result, err = r.resultPending(res, dbv1alpha1.ReasonApprovalPending, "")
+	result, err = r.resultPending(context.Background(), res, dbv1alpha1.ReasonApprovalPending, "")
 	require.NoError(t, err)
 	require.Equal(t, retryDuration, result.RequeueAfter)
 	// Other pending reasons keep the fixed delay.
 	r.pending.entries[key] = pendingEntry{key: res.Status.PlanURL, since: time.Now().Add(-time.Hour)}
-	result, err = r.resultPending(res, dbv1alpha1.ReasonGettingDevDB, "")
+	result, err = r.resultPending(context.Background(), res, dbv1alpha1.ReasonGettingDevDB, "")
 	require.NoError(t, err)
 	require.Equal(t, retryDuration, result.RequeueAfter)
 }

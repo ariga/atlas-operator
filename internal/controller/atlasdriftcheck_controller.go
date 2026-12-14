@@ -132,7 +132,16 @@ func (r *AtlasDriftCheckReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	prev := res.Status.DeepCopy()
+	var stopped bool
 	defer func() {
+		// A check that was interrupted records nothing, see interrupted. One that
+		// finished before the signal is still written, with a context that
+		// outlives it.
+		if stopped {
+			return
+		}
+		ctx, cancel := detach(ctx)
+		defer cancel()
 		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			latest := &dbv1alpha1.AtlasDriftCheck{}
 			if err := r.Get(ctx, req.NamespacedName, latest); err != nil {
@@ -144,16 +153,22 @@ func (r *AtlasDriftCheckReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			log.Error(err, "failed to update resource status")
 		}
 	}()
-	result := r.reconcile(ctx, res)
+	var result ctrl.Result
+	result, stopped = r.reconcile(ctx, res)
+	if stopped {
+		return result, nil
+	}
 	r.recordTransitions(res, prev)
 	return result, nil
 }
 
-// reconcile runs a drift check and updates its status and retry time.
-func (r *AtlasDriftCheckReconciler) reconcile(ctx context.Context, res *dbv1alpha1.AtlasDriftCheck) ctrl.Result {
+// reconcile runs a drift check and updates its status and retry time. It
+// reports whether the check was interrupted, in which case the status holds
+// nothing to write.
+func (r *AtlasDriftCheckReconciler) reconcile(ctx context.Context, res *dbv1alpha1.AtlasDriftCheck) (_ ctrl.Result, stopped bool) {
 	if res.Spec.Suspend {
 		res.SetSuspended()
-		return ctrl.Result{}
+		return ctrl.Result{}, false
 	}
 	s := &driftRun{
 		r:   r,
@@ -163,24 +178,30 @@ func (r *AtlasDriftCheckReconciler) reconcile(ctx context.Context, res *dbv1alph
 	defer s.close()
 	interval := cmp.Or(res.Spec.Interval.Duration, defaultDriftInterval)
 	err := s.run(ctx)
+	if err != nil && interrupted(ctx) {
+		// Whichever step failed, the manager is shutting down: keep the previous
+		// result, the check runs again when the next process starts.
+		s.log.Info("the drift check was interrupted")
+		return ctrl.Result{}, true
+	}
 	perr, isPermanent := errors.AsType[*permanentError](err)
 	switch {
 	case err == nil:
 		// The check already updated the status.
-		return ctrl.Result{RequeueAfter: r.jitter(interval)}
+		return ctrl.Result{RequeueAfter: r.jitter(interval)}, false
 	case errors.Is(err, errTargetBusy):
 		res.SetTargetNotReady(err.Error())
-		return ctrl.Result{RequeueAfter: r.jitter(busyDriftRetry)}
+		return ctrl.Result{RequeueAfter: r.jitter(busyDriftRetry)}, false
 	case errors.Is(err, errLocked):
 		// Keep the previous result and retry soon.
 		s.log.Info("database is locked by another client, skipping this check")
-		return ctrl.Result{RequeueAfter: r.jitter(busyDriftRetry)}
+		return ctrl.Result{RequeueAfter: r.jitter(busyDriftRetry)}, false
 	case isPermanent:
 		res.SetCheckFailed(perr.reason, perr.Error(), true)
-		return ctrl.Result{RequeueAfter: r.jitter(interval)}
+		return ctrl.Result{RequeueAfter: r.jitter(interval)}, false
 	default:
 		res.SetCheckFailed(dbv1alpha1.ReasonCheckFailed, err.Error(), false)
-		return ctrl.Result{RequeueAfter: r.jitter(min(interval, transientDriftRetry))}
+		return ctrl.Result{RequeueAfter: r.jitter(min(interval, transientDriftRetry))}, false
 	}
 }
 
@@ -343,7 +364,7 @@ func (s *driftRun) exclude() []string {
 // classifyError classifies a failed check. Unknown errors are treated as
 // temporary so the check keeps retrying.
 func (s *driftRun) classifyError(ctx context.Context, err error) error {
-	msg := err.Error()
+	msg := cliMessage(err)
 	if e, ok := errors.AsType[*atlasexec.MigrateDriftError](err); ok {
 		msg = cmp.Or(e.Stderr, msg)
 		for _, r := range e.Result {
@@ -355,7 +376,12 @@ func (s *driftRun) classifyError(ctx context.Context, err error) error {
 	}
 	msg = cmp.Or(strings.TrimSpace(msg), "the drift check could not be completed")
 	switch {
-	case ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
+		// The report of the CLI that the deadline stopped is on its stdout, which
+		// atlasexec does not decode once the context is done: it is no message.
+		if e, ok := errors.AsType[*atlasexec.Error](err); ok {
+			msg = cmp.Or(strings.TrimSpace(e.Stderr), interruptedText)
+		}
 		return fmt.Errorf("the drift check timed out: %s", msg)
 	case strings.Contains(msg, errLocked.Error()):
 		return errLocked
