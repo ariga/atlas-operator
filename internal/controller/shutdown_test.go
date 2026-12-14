@@ -106,30 +106,8 @@ func stopSoon(t *testing.T) (context.Context, func()) {
 // interruptedReport is what atlasexec returns for a run that the CLI stopped
 // after the SIGTERM of a deadline: the notice, then the whole JSON report.
 func interruptedReport() error {
-	return &atlasexec.Error{Stdout: interruptNotice + "\n" +
+	return &atlasexec.Error{Stdout: "interrupt received, wait for exit or ^C to terminate\n" +
 		`{"Driver":"postgres","URL":{"Host":"db.internal:5432","Path":"/app"},"Pending":[{"Name":"1_users.sql"}]}`}
-}
-
-func TestCLIMessage(t *testing.T) {
-	const fixed = "the Atlas CLI was interrupted before it finished"
-	for _, tt := range []struct {
-		name string
-		err  error
-		want string
-	}{
-		{"plain", errors.New("boom"), "boom"},
-		{"stderr", &atlasexec.Error{Stderr: "boom", Stdout: "out"}, "boom"},
-		{"stdout without notice", &atlasexec.Error{Stdout: "out"}, "out"},
-		{"notice", interruptedReport(), fixed},
-		{"notice with a leading newline", &atlasexec.Error{Stdout: "\n" + interruptNotice + "\n{}"}, fixed},
-		{"wrapped", fmt.Errorf("applying: %w", transient(interruptedReport())), fixed},
-		// A CLI that wrote to stderr as well has a message of its own.
-		{"notice and stderr", &atlasexec.Error{Stdout: interruptNotice + "\n{}", Stderr: "boom"}, "boom"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, cliMessage(tt.err))
-		})
-	}
 }
 
 func TestInterrupted(t *testing.T) {
@@ -223,22 +201,6 @@ func TestMigration_FinishedBeforeShutdownIsRecorded(t *testing.T) {
 	st := tt.status()
 	require.Equal(t, dbv1alpha1.ReasonApplied, getReadyCondition(t, st.Conditions).Reason)
 	require.Equal(t, "20230412003626", st.LastAppliedVersion)
-}
-
-// The CLI of a run that was stopped by a deadline, not by a shutdown, prints
-// its report to stdout. That report is not a message for a status or an Event.
-func TestMigration_StoppedCLIReportIsNotTheMessage(t *testing.T) {
-	tt, mock := newShutdownMigration(t)
-	mock.apply.err = interruptedReport()
-	res, err := tt.r.Reconcile(context.Background(), migrationReq())
-	require.NoError(t, err)
-	require.NotZero(t, res.RequeueAfter, "a failure that is not a shutdown is retried")
-	st := tt.status()
-	cond := getReadyCondition(t, st.Conditions)
-	require.Equal(t, dbv1alpha1.ReasonMigrating, cond.Reason)
-	require.Equal(t, "the Atlas CLI was interrupted before it finished", cond.Message)
-	require.Equal(t, 1, st.Failed)
-	require.Equal(t, []string{"Warning TransientErr the Atlas CLI was interrupted before it finished"}, tt.events())
 }
 
 func newShutdownDrift(t *testing.T, check *dbv1alpha1.AtlasDriftCheck, mock AtlasExec) (*helper, *AtlasDriftCheckReconciler) {

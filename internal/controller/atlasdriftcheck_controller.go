@@ -364,7 +364,7 @@ func (s *driftRun) exclude() []string {
 // classifyError classifies a failed check. Unknown errors are treated as
 // temporary so the check keeps retrying.
 func (s *driftRun) classifyError(ctx context.Context, err error) error {
-	msg := cliMessage(err)
+	msg := err.Error()
 	if e, ok := errors.AsType[*atlasexec.MigrateDriftError](err); ok {
 		msg = cmp.Or(e.Stderr, msg)
 		for _, r := range e.Result {

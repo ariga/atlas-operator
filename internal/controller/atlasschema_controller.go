@@ -120,7 +120,7 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 	defer func() {
 		// An interrupted run records nothing, see interrupted.
-		if errors.Is(err, errInterrupted) {
+		if errors.Is(err, context.Canceled) {
 			err = nil
 			return
 		}
@@ -245,7 +245,7 @@ func (r *AtlasSchemaReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			return r.resultErr(ctx, res, err, dbv1alpha1.ReasonWhoAmI)
 		}
 	case err != nil:
-		res.SetNotReady(dbv1alpha1.ReasonWhoAmI, cliMessage(err))
+		res.SetNotReady(dbv1alpha1.ReasonWhoAmI, err.Error())
 	default:
 		log.Info("the resource is connected to Atlas Cloud", "org", whoami.Org)
 	}
@@ -629,17 +629,17 @@ func (r *AtlasSchemaReconciler) recordErrEvent(res *dbv1alpha1.AtlasSchema, err 
 	if isTransient(err) {
 		reason = "TransientErr"
 	}
-	r.recorder.Event(res, corev1.EventTypeWarning, reason, strings.TrimSpace(cliMessage(err)))
+	r.recorder.Event(res, corev1.EventTypeWarning, reason, strings.TrimSpace(err.Error()))
 }
 
 func (r *AtlasSchemaReconciler) resultErr(
 	ctx context.Context, res *dbv1alpha1.AtlasSchema, err error, reason string,
 ) (ctrl.Result, error) {
 	if interrupted(ctx) {
-		return ctrl.Result{}, errInterrupted
+		return ctrl.Result{}, ctx.Err()
 	}
 	err = transient(err)
-	res.SetNotReady(reason, cliMessage(err))
+	res.SetNotReady(reason, err.Error())
 	r.recordErrEvent(res, err)
 	if res.IsExceedBackoffLimit() {
 		r.recorder.Event(res, corev1.EventTypeWarning, "BackoffLimitExceeded", "backoff limit exceeded")
@@ -652,9 +652,9 @@ func (r *AtlasSchemaReconciler) resultCLIErr(
 	ctx context.Context, res *dbv1alpha1.AtlasSchema, err error, reason string,
 ) (ctrl.Result, error) {
 	if interrupted(ctx) {
-		return ctrl.Result{}, errInterrupted
+		return ctrl.Result{}, ctx.Err()
 	}
-	res.SetNotReady(reason, cliMessage(err))
+	res.SetNotReady(reason, err.Error())
 	r.recordErrEvent(res, err)
 	if res.IsExceedBackoffLimit() {
 		r.recorder.Event(res, corev1.EventTypeWarning, "BackoffLimitExceeded", "Backoff limit exceeded")
@@ -670,7 +670,7 @@ func (r *AtlasSchemaReconciler) resultPending(
 	ctx context.Context, res *dbv1alpha1.AtlasSchema, reason, message string,
 ) (ctrl.Result, error) {
 	if interrupted(ctx) {
-		return ctrl.Result{}, errInterrupted
+		return ctrl.Result{}, ctx.Err()
 	}
 	delay := retryDuration
 	if reason == dbv1alpha1.ReasonApprovalPending {

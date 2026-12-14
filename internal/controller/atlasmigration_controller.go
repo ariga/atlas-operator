@@ -117,7 +117,7 @@ func (r *AtlasMigrationReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	defer func() {
 		// An interrupted run records nothing, see interrupted.
-		if errors.Is(err, errInterrupted) {
+		if errors.Is(err, context.Canceled) {
 			err = nil
 			return
 		}
@@ -126,9 +126,6 @@ func (r *AtlasMigrationReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		ctx, cancel := detach(ctx)
 		defer cancel()
 		// At the end of reconcile, update the status of the resource base on the error
-		if err != nil {
-			r.recordErrEvent(res, err)
-		}
 		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			latest := &dbv1alpha1.AtlasMigration{}
 			if err := r.Get(ctx, req.NamespacedName, latest); err != nil {
@@ -822,20 +819,20 @@ func (r *AtlasMigrationReconciler) recordErrEvent(res *dbv1alpha1.AtlasMigration
 	case isTransient(err):
 		reason = "TransientErr"
 	}
-	r.recorder.Event(res, corev1.EventTypeWarning, reason, strings.TrimSpace(cliMessage(err)))
+	r.recorder.Event(res, corev1.EventTypeWarning, reason, strings.TrimSpace(err.Error()))
 }
 
 func (r *AtlasMigrationReconciler) resultErr(
 	ctx context.Context, res *dbv1alpha1.AtlasMigration, err error, reason string,
 ) (ctrl.Result, error) {
 	if interrupted(ctx) {
-		return ctrl.Result{}, errInterrupted
+		return ctrl.Result{}, ctx.Err()
 	}
 	if e, ok := errors.AsType[reasoner](err); ok {
 		reason = e.Reason()
 	}
 	err = transient(err)
-	res.SetNotReady(reason, cliMessage(err))
+	res.SetNotReady(reason, err.Error())
 	r.recordErrEvent(res, err)
 	if res.IsExceedBackoffLimit() {
 		r.recorder.Event(res, corev1.EventTypeWarning, "BackoffLimitExceeded", "backoff limit exceeded")
@@ -847,7 +844,7 @@ func (r *AtlasMigrationReconciler) resultErr(
 func (r *AtlasMigrationReconciler) resultPending(
 	ctx context.Context, res *dbv1alpha1.AtlasMigration, reason, message string) (ctrl.Result, error) {
 	if interrupted(ctx) {
-		return ctrl.Result{}, errInterrupted
+		return ctrl.Result{}, ctx.Err()
 	}
 	res.SetNotReady(reason, message)
 	r.recorder.Event(res, corev1.EventTypeWarning, reason, message)
