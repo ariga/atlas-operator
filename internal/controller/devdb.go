@@ -223,10 +223,18 @@ func (r *devDBReconciler) devURL(ctx context.Context, sc client.Object, targetUR
 // Atlas is given the URL only, never the project config: without --url,
 // `schema clean --env` falls back to the env url, the target database.
 func (r *devDBReconciler) clean(ctx context.Context, sc client.Object, cli AtlasExec, devURL string) {
+	cleanDevDB(ctx, cli, devURL, func(eventtype, reason, msg string) {
+		r.recorder.Event(sc, eventtype, reason, msg)
+	})
+}
+
+// cleanDevDB implements devDBReconciler.clean, reporting events with the given
+// function. It does not use the Kubernetes API, so it also runs in a runner pod.
+func cleanDevDB(ctx context.Context, cli AtlasExec, devURL string, event func(eventtype, reason, msg string)) {
 	u, err := url.Parse(devURL)
 	if err != nil {
 		// Not the parse error, as it contains the URL and its credentials.
-		r.recorder.Event(sc, corev1.EventTypeWarning, ReasonCleaningDevDB, "Error cleaning the dev database: invalid URL")
+		event(corev1.EventTypeWarning, ReasonCleaningDevDB, "Error cleaning the dev database: invalid URL")
 		return
 	}
 	params := []*atlasexec.SchemaCleanParams{{URL: devURL, AutoApprove: true}}
@@ -252,14 +260,14 @@ func (r *devDBReconciler) clean(ctx context.Context, sc client.Object, cli Atlas
 		case err != nil && p.URL != devURL && strings.Contains(err.Error(), `schema "public" was not found`):
 			// The database has no "public" schema to empty.
 		case err != nil:
-			r.recorder.Eventf(sc, corev1.EventTypeWarning, ReasonCleaningDevDB, "Error cleaning the dev database: %s", strings.TrimSpace(err.Error()))
+			event(corev1.EventTypeWarning, ReasonCleaningDevDB, fmt.Sprintf("Error cleaning the dev database: %s", strings.TrimSpace(err.Error())))
 			return
 		case res != nil && res.Applied != nil:
 			dropped = append(dropped, res.Applied.Applied...)
 		}
 	}
 	if len(dropped) > 0 {
-		r.recorder.Eventf(sc, corev1.EventTypeNormal, ReasonCleanedDevDB, "Dropped leftovers from the dev database: %s", strings.Join(truncateSQL(dropped, sqlLimitSize), " "))
+		event(corev1.EventTypeNormal, ReasonCleanedDevDB, fmt.Sprintf("Dropped leftovers from the dev database: %s", strings.Join(truncateSQL(dropped, sqlLimitSize), " ")))
 	}
 }
 

@@ -1,0 +1,62 @@
+{{- if eq .Values.execution.mode "pod" }}
+# Runner pods report the results of their runs to this Service, over gRPC with
+# mutual TLS. Every replica of the operator serves it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "atlas-operator.resultsServiceName" . }}
+  labels:
+    app.kubernetes.io/component: runner-results
+  {{- include "atlas-operator.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    control-plane: controller-manager
+  {{- include "atlas-operator.selectorLabels" . | nindent 4 }}
+  ports:
+  - name: results
+    port: {{ .Values.execution.results.port }}
+    targetPort: results
+    protocol: TCP
+{{- if .Values.rbac.create }}
+---
+# The operator keeps the CA of the runner certificates in a Secret of its own
+# namespace, and creates it on first start.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "atlas-operator.fullname" . }}-runner-ca
+  labels:
+  {{- include "atlas-operator.labels" . | nindent 4 }}
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  resourceNames:
+  - {{ include "atlas-operator.runnerCASecretName" . }}
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "atlas-operator.fullname" . }}-runner-ca
+  labels:
+  {{- include "atlas-operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "atlas-operator.fullname" . }}-runner-ca
+subjects:
+- kind: ServiceAccount
+  name: {{ include "atlas-operator.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- end }}

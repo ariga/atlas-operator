@@ -73,6 +73,12 @@ spec:
           initialDelaySeconds: 15
           periodSeconds: 20
         name: manager
+        {{- if eq .Values.execution.mode "pod" }}
+        ports:
+        - name: results
+          containerPort: {{ .Values.execution.results.port }}
+          protocol: TCP
+        {{- end }}
         readinessProbe:
           httpGet:
             path: /readyz
@@ -90,6 +96,24 @@ spec:
           value: "{{ .Values.allowCustomConfig }}"
         - name: WATCH_SECRETS
           value: "{{ include "atlas-operator.watchSecrets" . }}"
+        - name: EXECUTION_MODE
+          value: {{ .Values.execution.mode | quote }}
+        {{- if eq .Values.execution.mode "pod" }}
+        - name: RUNNER_IMAGE
+          value: {{ .Values.execution.runner.image | default (printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion)) | quote }}
+        - name: RUNNER_IMAGE_PULL_POLICY
+          value: {{ .Values.execution.runner.pullPolicy | default .Values.image.pullPolicy | quote }}
+        - name: RUNNER_RESULTS_ADDRESS
+          value: "{{ include "atlas-operator.resultsServiceName" . }}.{{ .Release.Namespace }}.svc:{{ .Values.execution.results.port }}"
+        - name: RESULTS_BIND_ADDRESS
+          value: ":{{ .Values.execution.results.port }}"
+        - name: RUNNER_CA_SECRET
+          value: {{ include "atlas-operator.runnerCASecretName" . | quote }}
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        {{- end }}
         {{- if .Values.persistence.enabled }}
         - name: DATA_DIR
           value: {{ .Values.persistence.mountPath | quote }}

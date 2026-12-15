@@ -33,6 +33,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 # Copy the go source
 COPY cmd/main.go cmd/main.go
+COPY cmd/runner/ cmd/runner/
 COPY api/ api/
 COPY internal/ internal/
 
@@ -40,7 +41,9 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} CGO_ENABLED=0 \
     go build -ldflags "-X 'main.version=${OPERATOR_VERSION}'" \
-    -o manager cmd/main.go
+    -o manager cmd/main.go && \
+    GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} CGO_ENABLED=0 \
+    go build -o atlas-runner ./cmd/runner
 
 # Fetching the Atlas CLI is a plain download, so this stage also runs on
 # BUILDPLATFORM. The target architecture is passed to the install script
@@ -62,6 +65,7 @@ RUN apk add --update --no-cache --repository=https://dl-cdn.alpinelinux.org/alpi
     'busybox>=1.38.0-r9'
 WORKDIR /
 COPY --from=builder /workspace/manager .
+COPY --from=builder /workspace/atlas-runner .
 COPY --from=atlas --chmod=755 /usr/local/bin/atlas /usr/local/bin
 ENV ATLAS_KUBERNETES_OPERATOR=1
 USER 65532:65532

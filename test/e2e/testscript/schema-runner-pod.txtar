@@ -1,0 +1,185 @@
+# Verify the pod execution mode of AtlasSchema: the operator runs the Atlas CLI in
+# a Job in the namespace of the resource, under the ServiceAccount the resource
+# names, and the runner reports the result back over gRPC with mutual TLS.
+#
+# The default operator of the harness runs the Atlas CLI in-process, so we install
+# a SECOND operator in pod mode via Helm, scoped to this namespace and to the
+# resources labelled e2e.atlasgo.io/operator=scoped. The default operator skips
+# those resources (see config/customconfig), so every change below is made by a
+# runner pod.
+
+db postgres:15.4 DB_URL
+db postgres:15.4 DEV_URL postgres-dev
+kubectl create secret generic db-creds --from-literal=url=${DB_URL}
+kubectl create secret generic dev-creds --from-literal=url=${DEV_URL}
+
+# Install the pod-mode operator. crds.create=false because the default operator
+# already owns the CRDs in the cluster.
+cat values.yaml.tmpl > values.yaml
+helm install runner ${CHART} -f values.yaml --wait --debug
+
+# One ServiceAccount the namespace admin allowed for runner pods, one not allowed.
+kubectl apply -f serviceaccounts.yaml
+
+# A resource naming a ServiceAccount without the opt-in label never starts a run.
+kubectl apply -f schema-denied.yaml
+kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="Ready")].reason}'=RunnerServiceAccountNotAllowed --timeout=5m AtlasSchema/runner-denied
+kubectl get AtlasSchema/runner-denied -o jsonpath --template='{.status.conditions[?(@.type=="Ready")].message}'
+stdout 'must have the label atlasgo.io/runner=allowed'
+kubectl get jobs -l atlasgo.io/atlasschema=runner-denied -o name
+! stdout .
+
+# A resource naming an allowed ServiceAccount is applied by a runner pod.
+kubectl apply -f schema.yaml
+kubectl-wait-ready AtlasSchema/runner-schema
+atlas schema inspect -u ${DB_URL}
+cmp stdout schema.hcl
+
+# The run was a Job under the runner ServiceAccount, without a Kubernetes API token.
+kubectl get jobs -l atlasgo.io/atlasschema=runner-schema -o name
+stdout -count=1 'job.batch/runner-schema-'
+kubectl get pods -l atlasgo.io/atlasschema=runner-schema -o jsonpath --template='{.items[0].spec.serviceAccountName}'
+stdout '^atlas-runner$'
+kubectl get pods -l atlasgo.io/atlasschema=runner-schema -o jsonpath --template='{.items[0].spec.automountServiceAccountToken}'
+stdout '^false$'
+kubectl get pods -l atlasgo.io/atlasschema=runner-schema -o jsonpath --template='{.items[0].spec.volumes[*].name}'
+! stdout 'kube-api-access'
+
+# The runner reported its result over gRPC, and the operator stored it in a Secret
+# owned by the Job.
+kubectl logs -l atlasgo.io/atlasschema=runner-schema --tail=-1
+stdout 'reported the result of the run'
+wait-log ${NAMESPACE} app.kubernetes.io/instance=runner 'received the result of a run'
+kubectl get secrets -l atlasgo.io/run-id -o name
+stdout 'secret/runner-schema-[0-9a-f]+-result'
+kubectl get AtlasSchema/runner-schema -o jsonpath --template='{.status.runner.fingerprint}'
+stdout '^[0-9a-f]{32}$'
+
+# Changing the desired schema starts a new run.
+kubectl apply -f schema-v2.yaml
+kubectl wait --for=jsonpath='{.status.observedGeneration}'=2 --timeout=10m AtlasSchema/runner-schema
+kubectl-wait-ready AtlasSchema/runner-schema
+atlas schema inspect -u ${DB_URL}
+stdout 'column "c1"'
+kubectl get jobs -l atlasgo.io/atlasschema=runner-schema -o name
+stdout -count=2 'job.batch/runner-schema-'
+
+# The default, in-process operator never reconciled the scoped resources.
+exec kubectl logs -n ${CONTROLLER_NS} -l control-plane=controller-manager --tail=-1
+! stdout 'runner-schema'
+! stdout 'runner-denied'
+
+# Clean up the pod-mode operator (also removes its cluster-scoped RBAC).
+helm uninstall runner --wait
+
+-- values.yaml.tmpl --
+image:
+  repository: ${CONTROLLER_IMAGE_REPO}
+  tag: "${CONTROLLER_IMAGE_TAG}"
+crds:
+  create: false
+labelSelector:
+  - "e2e.atlasgo.io/operator=scoped"
+watchNamespaces:
+  - ${NAMESPACE}
+execution:
+  mode: pod
+-- serviceaccounts.yaml --
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: atlas-runner
+  labels:
+    atlasgo.io/runner: allowed
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: not-allowed
+-- schema-denied.yaml --
+apiVersion: db.atlasgo.io/v1alpha1
+kind: AtlasSchema
+metadata:
+  name: runner-denied
+  labels:
+    e2e.atlasgo.io/operator: scoped
+spec:
+  urlFrom:
+    secretKeyRef:
+      name: db-creds
+      key: url
+  devURLFrom:
+    secretKeyRef:
+      name: dev-creds
+      key: url
+  runner:
+    serviceAccountName: not-allowed
+  schema:
+    sql: |
+      create table denied (
+        id int not null,
+        primary key (id)
+      );
+-- schema.yaml --
+apiVersion: db.atlasgo.io/v1alpha1
+kind: AtlasSchema
+metadata:
+  name: runner-schema
+  labels:
+    e2e.atlasgo.io/operator: scoped
+spec:
+  urlFrom:
+    secretKeyRef:
+      name: db-creds
+      key: url
+  devURLFrom:
+    secretKeyRef:
+      name: dev-creds
+      key: url
+  runner:
+    serviceAccountName: atlas-runner
+  schema:
+    sql: |
+      create table users (
+        id int not null,
+        primary key (id)
+      );
+-- schema-v2.yaml --
+apiVersion: db.atlasgo.io/v1alpha1
+kind: AtlasSchema
+metadata:
+  name: runner-schema
+  labels:
+    e2e.atlasgo.io/operator: scoped
+spec:
+  urlFrom:
+    secretKeyRef:
+      name: db-creds
+      key: url
+  devURLFrom:
+    secretKeyRef:
+      name: dev-creds
+      key: url
+  runner:
+    serviceAccountName: atlas-runner
+  schema:
+    sql: |
+      create table users (
+        id int not null,
+        c1 int null,
+        primary key (id)
+      );
+-- schema.hcl --
+table "users" {
+  schema = schema.public
+  column "id" {
+    null = false
+    type = integer
+  }
+  primary_key {
+    columns = [column.id]
+  }
+}
+schema "public" {
+  comment = "standard public schema"
+}

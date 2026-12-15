@@ -79,6 +79,9 @@ type (
 		// +optional
 		// +kubebuilder:default=0
 		Failed int `json:"failed"`
+		// Runner is the state of the runs in pod execution mode.
+		// +optional
+		Runner *RunnerStatus `json:"runner,omitempty"`
 	}
 	// AtlasSchemaSpec defines the desired state of AtlasSchema
 	AtlasSchemaSpec struct {
@@ -116,6 +119,10 @@ type (
 		// BackoffLimit is the number of retries on error.
 		// +kubebuilder:default=20
 		BackoffLimit int `json:"backoffLimit,omitempty"`
+		// Runner configures the pod that runs the Atlas CLI when the operator runs in
+		// pod execution mode.
+		// +optional
+		Runner *RunnerSpec `json:"runner,omitempty"`
 	}
 	// Schema defines the desired state of the target database schema in plain SQL or HCL.
 	Schema struct {
@@ -263,6 +270,8 @@ func (sc *AtlasSchema) SetReady(status AtlasSchemaStatus, report any) {
 		msg = "The schema has been applied successfully."
 	}
 	status.ObservedGeneration = sc.Generation
+	// The runner state is owned by the controller, not by the run.
+	status.Runner = sc.Status.Runner
 	sc.Status = status
 	sc.setCondition(metav1.Condition{
 		Type:    readyCond,
