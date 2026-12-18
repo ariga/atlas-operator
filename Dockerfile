@@ -16,7 +16,7 @@
 # Build the manager binary.
 # Pinned to BUILDPLATFORM so the compiler always runs natively and
 # cross-compiles to TARGETARCH, instead of running under QEMU emulation.
-FROM --platform=${BUILDPLATFORM} golang:1.26.10-alpine3.24 AS builder
+FROM --platform=${BUILDPLATFORM} golang:1.26.12-alpine3.24 AS builder
 ARG TARGETOS
 ARG TARGETARCH
 ARG OPERATOR_VERSION
@@ -59,7 +59,7 @@ RUN apk add --update --no-cache --repository=https://dl-cdn.alpinelinux.org/alpi
     'zlib>=1.4-r0' \
     'musl>=1.2.6-r6' \
     'musl-utils>=1.2.6-r6' \
-    'busybox>=1.38.0-r9'
+    'busybox>=1.38.0-r13'
 WORKDIR /
 COPY --from=builder /workspace/manager .
 COPY --from=atlas --chmod=755 /usr/local/bin/atlas /usr/local/bin
