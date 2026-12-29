@@ -59,6 +59,11 @@ spec:
           spec:
             description: AtlasMigrationSpec defines the desired state of AtlasMigration
             properties:
+              allowDirty:
+                description: |-
+                  AllowDirty allows the first migration to run on a database that is not clean, e.g. one
+                  that other teams manage objects in. It cannot be set together with baseline.
+                type: boolean
               backoffLimit:
                 default: 20
                 description: BackoffLimit is the number of retries on error.

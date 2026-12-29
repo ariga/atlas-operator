@@ -828,6 +828,34 @@ func TestReconcile_reconcile_baseline(t *testing.T) {
 	require.EqualValues(t, "baseline", report.Applied[0].Type)
 }
 
+func TestReconcile_reconcile_allowDirty(t *testing.T) {
+	tt := migrationCliTest(t)
+	tt.initDefaultMigrationDir()
+	(&test{T: tt.T, dburl: tt.dburl}).initDB("create table other_team (c int);")
+
+	res := &dbv1alpha1.AtlasMigration{
+		ObjectMeta: migrationObjmeta(),
+		Spec: dbv1alpha1.AtlasMigrationSpec{
+			TargetSpec: dbv1alpha1.TargetSpec{URL: tt.dburl},
+			EnvName:    "test",
+			Dir: dbv1alpha1.Dir{
+				ConfigMapRef: &corev1.LocalObjectReference{Name: "my-configmap"},
+			},
+		},
+	}
+	_, err := tt.r.reconcile(context.Background(), res)
+	require.NoError(t, err)
+	require.False(t, res.IsReady())
+	require.Contains(t, res.Status.Conditions[0].Message, "connected database is not clean")
+
+	// The failed attempt left an empty revisions table, which "migrate status" reads first.
+	res.Spec.AllowDirty = true
+	_, err = tt.r.reconcile(context.Background(), res)
+	require.NoError(t, err)
+	require.True(t, res.IsReady())
+	require.EqualValues(t, "20230412003626", res.Status.LastAppliedVersion)
+}
+
 func TestReconcile_getSecretValue(t *testing.T) {
 	tt := migrationCliTest(t)
 	tt.k8s.put(
@@ -1077,6 +1105,27 @@ func TestBaselineTemplate(t *testing.T) {
   migration {
     dir      = "file://migrations"
     baseline = "20230412003626"
+  }
+}
+`, fileContent.String())
+}
+
+func TestAllowDirtyTemplate(t *testing.T) {
+	migrate := &migrationData{
+		EnvName:    defaultEnvName,
+		URL:        must(url.Parse("sqlite://file2/?mode=memory")),
+		DevURL:     "sqlite://dev/?mode=memory",
+		Dir:        must(memDir(map[string]string{})),
+		AllowDirty: true,
+	}
+	var fileContent bytes.Buffer
+	require.NoError(t, migrate.render(&fileContent))
+	require.EqualValues(t, `env "kubernetes" {
+  url = "sqlite://file2/?mode=memory"
+  dev = "sqlite://dev/?mode=memory"
+  migration {
+    dir         = "file://migrations"
+    allow_dirty = true
   }
 }
 `, fileContent.String())
