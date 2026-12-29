@@ -1,0 +1,103 @@
+# This test verifies that spec.allowDirty lets the first migration run on a
+# database that already holds objects the migration directory does not manage.
+db postgres:15.4 DB_URL
+kubectl create secret generic db-creds --from-literal=url=${DB_URL}
+kubectl create configmap migration-dir --from-file=migrations-v1
+
+# Another team already manages a table in the target database.
+kubectl exec -i deploy/postgres -- psql -U root -d postgres -c 'CREATE TABLE other_team (id int); INSERT INTO other_team VALUES (42);'
+
+# By default, the first migration is rejected and nothing is applied.
+kubectl apply -f migration.yaml
+kubectl wait --timeout=5m --for=jsonpath='{.status.conditions[?(@.type=="Ready")].reason}'=Migrating AtlasMigration/pg
+kubectl get -o jsonpath --template='{.status.conditions[?(@.type=="Ready")].message}' AtlasMigration/pg
+stdout 'connected database is not clean'
+kubectl exec -i deploy/postgres -- psql -U root -d postgres -tAc 'SELECT to_regclass($$public.users$$) IS NULL'
+stdout '^t$'
+
+# Setting allowDirty together with baseline is rejected.
+kubectl apply -f migration-conflict.yaml
+kubectl wait --timeout=5m --for=jsonpath='{.status.conditions[?(@.type=="Ready")].reason}'=Migrating AtlasMigration/conflict
+kubectl get -o jsonpath --template='{.status.conditions[?(@.type=="Ready")].message}' AtlasMigration/conflict
+stdout 'allow_dirty, baseline .*mutually exclusive'
+kubectl delete AtlasMigration/conflict
+
+# Opting in recovers the failed resource.
+kubectl patch AtlasMigration/pg --type merge --patch-file patch-allow-dirty.yaml
+kubectl wait --timeout=5m --for=condition=ready AtlasMigration/pg
+kubectl wait --timeout=5m --for=jsonpath='{.status.lastAppliedVersion}'=20240101000000 AtlasMigration/pg
+kubectl exec -i deploy/postgres -- psql -U root -d postgres -tAc 'SELECT count(*) FROM users'
+stdout '^0$'
+
+# Only the first migration needs allowDirty: later ones run without it.
+kubectl patch AtlasMigration/pg --type merge --patch-file patch-disallow-dirty.yaml
+kubectl create configmap migration-dir --from-file=migrations-v2 --dry-run=client -o yaml
+stdin stdout
+kubectl apply -f -
+kubectl wait --timeout=5m --for=jsonpath='{.status.lastAppliedVersion}'=20240102000000 AtlasMigration/pg
+kubectl wait --timeout=5m --for=condition=ready AtlasMigration/pg
+kubectl exec -i deploy/postgres -- psql -U root -d postgres -tAc 'SELECT count(*) FROM posts'
+stdout '^0$'
+
+# The table of the other team is left untouched.
+kubectl exec -i deploy/postgres -- psql -U root -d postgres -tAc 'SELECT id FROM other_team'
+stdout '^42$'
+-- migrations-v1/atlas.sum --
+h1:9EsyG7MIbqVlV963BYthEth6GVnlBhkAyGUQBK91wpo=
+20240101000000_users.sql h1:ti8ZqdQj20DmV49iiAp9MkFVZn31qNETV7x1DxtJY9E=
+-- migrations-v1/20240101000000_users.sql --
+-- Create "users" table
+CREATE TABLE "users" (
+  "id" integer NOT NULL,
+  PRIMARY KEY ("id")
+);
+-- migrations-v2/atlas.sum --
+h1:gWmDvhKZCXCs9RuXDUOTb7Dbz3ZcARgmIUAxwg+cQZk=
+20240101000000_users.sql h1:ti8ZqdQj20DmV49iiAp9MkFVZn31qNETV7x1DxtJY9E=
+20240102000000_posts.sql h1:h8H461pG1V9SeegqJc65o4Jt8G8UvhHVUdg7QZCaZOA=
+-- migrations-v2/20240101000000_users.sql --
+-- Create "users" table
+CREATE TABLE "users" (
+  "id" integer NOT NULL,
+  PRIMARY KEY ("id")
+);
+-- migrations-v2/20240102000000_posts.sql --
+-- Create "posts" table
+CREATE TABLE "posts" (
+  "id" integer NOT NULL,
+  PRIMARY KEY ("id")
+);
+-- migration.yaml --
+apiVersion: db.atlasgo.io/v1alpha1
+kind: AtlasMigration
+metadata:
+  name: pg
+spec:
+  dir:
+    configMapRef:
+      name: "migration-dir"
+  urlFrom:
+    secretKeyRef:
+      name: db-creds
+      key: url
+-- migration-conflict.yaml --
+apiVersion: db.atlasgo.io/v1alpha1
+kind: AtlasMigration
+metadata:
+  name: conflict
+spec:
+  allowDirty: true
+  baseline: "20240101000000"
+  dir:
+    configMapRef:
+      name: "migration-dir"
+  urlFrom:
+    secretKeyRef:
+      name: db-creds
+      key: url
+-- patch-allow-dirty.yaml --
+spec:
+  allowDirty: true
+-- patch-disallow-dirty.yaml --
+spec:
+  allowDirty: false

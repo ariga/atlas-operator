@@ -83,6 +83,7 @@ type (
 		Cloud           *Cloud
 		RevisionsSchema string
 		Baseline        string
+		AllowDirty      bool
 		ExecOrder       string
 		MigrateDown     bool
 		ObservedHash    string
@@ -688,6 +689,7 @@ func extractMigrationData(ctx context.Context, c client.Reader, res *dbv1alpha1.
 			DevURL:          s.DevURL,
 			RevisionsSchema: s.RevisionsSchema,
 			Baseline:        s.Baseline,
+			AllowDirty:      s.AllowDirty,
 			ExecOrder:       string(s.ExecOrder),
 			MigrateDown:     false,
 			Policy:          s.Policy,
@@ -1008,6 +1010,9 @@ func (d *migrationData) asBlocks() []*hclwrite.Block {
 	}
 	if d.Baseline != "" {
 		migrationBody.SetAttributeValue("baseline", cty.StringVal(d.Baseline))
+	}
+	if d.AllowDirty {
+		migrationBody.SetAttributeValue("allow_dirty", cty.True)
 	}
 	if d.RevisionsSchema != "" {
 		migrationBody.SetAttributeValue("revisions_schema", cty.StringVal(d.RevisionsSchema))
